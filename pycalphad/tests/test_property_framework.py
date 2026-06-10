@@ -341,3 +341,15 @@ def test_isolated_phase_of_line_compound_away_from_its_composition(load_database
     compset = CompositionSet(wks.phase_record_factory["CUMG2"])
     compset.update(np.array([1.0, 1.0]), 1.0, np.array([1.0, 101325.0, 600.0]))
     assert np.all(np.isnan(wks.get(*[IsolatedPhase(compset, wks)(p) for p in ["GM(CUMG2)", "MU(MG)", "X(CUMG2,MG)"]])))
+
+
+@select_database("C002_NiTiCr_LuXiaogang.tdb")
+def test_isolated_phase_issue670(load_database):
+    """See issue 670, isolated phase for B19_PRIME phase should agree with the """
+    dbf = load_database()
+    phase_name = "B19_PRIME"
+    # NOTE: this can be somewhat step size dependent, i.e. (0.499,0.52,0.002) might work, but (0.499,0.52,0.001) does not
+    wks = Workspace(dbf, components = ['NI', 'TI', 'VA'], phases = [phase_name], conditions = {v.X('NI'): (0.499,0.52,0.002), v.T: 300, v.P:101325, v.N: 1})
+    np.testing.assert_allclose(wks.get("GM"), wks.get(IsolatedPhase(phase_name, wks)(f"GM({phase_name})")))
+    wks = Workspace(dbf, components = ['NI', 'TI', 'VA'], phases = [phase_name], conditions = {v.X('NI'): (0.499,0.52,0.001), v.T: 300, v.P:101325, v.N: 1})
+    np.testing.assert_allclose(wks.get("GM"), wks.get(IsolatedPhase(phase_name, wks)(f"GM({phase_name})")))

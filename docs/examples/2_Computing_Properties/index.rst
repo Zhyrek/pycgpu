@@ -11,3 +11,4 @@ Computing Properties
    5_ViscosityModel
    6_ButlerSurfaceTension
    7_LegacyEnergySurface
+   8_EllinghamDiagram

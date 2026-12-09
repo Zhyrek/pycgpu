@@ -26,7 +26,8 @@ _ZERO_EQ_SOLN = np.zeros(1, dtype=np.float64)
 # Grid GM evaluation is split over worker threads (the compiled functions run without
 # the GIL). PYCALPHAD_MAPPING_THREADS sets the number of threads; 1 disables threading.
 _DEFAULT_MAX_THREADS = 8
-_MIN_ROWS_PER_TASK = 2048
+_MIN_ROWS_PER_TASK = 1024
+_MIN_THREADED_ROWS = 4096
 _POOL = None
 _POOL_KEY = None
 _POOL_LOCK = threading.Lock()
@@ -57,6 +58,33 @@ def _get_pool(n_threads):
             _POOL = ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="pycalphad-mapping")
             _POOL_KEY = key
         return _POOL
+
+
+def _run_tasks(tasks, n_threads):
+    """Run eval_rows(*task) for every task: the calling thread and up to n_threads - 1
+    pool workers take tasks from a shared index until none are left."""
+    lock = threading.Lock()
+    next_task = [0]
+
+    def work():
+        while True:
+            with lock:
+                i = next_task[0]
+                next_task[0] = i + 1
+            if i >= len(tasks):
+                return
+            eval_rows(*tasks[i])
+
+    pool = _get_pool(n_threads)
+    futs = [pool.submit(work) for _ in range(min(n_threads, len(tasks)) - 1)]
+    try:
+        work()
+    finally:
+        # never return (and release the grid's lock) with work in flight
+        if futs:
+            wait(futs)
+    for fut in futs:
+        fut.result()
 
 
 def _is_reentrant(fast_function):
@@ -256,9 +284,9 @@ class _GlobalMinGrid:
         if self._gm_funcs is None:
             self._gm_funcs = [gm_function(entry.pr) for entry in self.entries]
         n_threads = _num_threads()
-        threaded = n_threads > 1 and self.n_total >= 2 * _MIN_ROWS_PER_TASK
-        # Row ranges of about equal size, a few per thread, never crossing phases
-        rows_per_task = max(_MIN_ROWS_PER_TASK, -(-self.n_total // (3 * n_threads))) if threaded else self.n_total
+        threaded = n_threads > 1 and self.n_total >= _MIN_THREADED_ROWS
+        # Row ranges of about equal size, several per thread (cores differ in speed), never crossing phases
+        rows_per_task = max(_MIN_ROWS_PER_TASK, -(-self.n_total // (8 * n_threads))) if threaded else self.n_total
         sv_vals = np.ascontiguousarray(sv_vals, dtype=np.float64)
         tasks = []
         for entry, func in zip(self.entries, self._gm_funcs):
@@ -272,15 +300,7 @@ class _GlobalMinGrid:
             else:
                 eval_rows(func, out, sv_vals, entry.pts, 0, entry.n_pts)
         if len(tasks) > 1:
-            pool = _get_pool(n_threads)
-            futs = [pool.submit(eval_rows, *t) for t in tasks[1:]]
-            try:
-                eval_rows(*tasks[0])  # the calling thread takes a share too
-            finally:
-                # never return (and release the lock on this grid) with work in flight
-                wait(futs)
-            for fut in futs:
-                fut.result()
+            _run_tasks(tasks, n_threads)
         elif tasks:
             eval_rows(*tasks[0])
 

@@ -145,6 +145,10 @@ def test_global_min_grid_threads_bit_identical(load_database, monkeypatch, n_thr
     si = _system_info(dbf, ALCRNI_COMPS, sorted(dbf.phases))
     monkeypatch.setenv("PYCALPHAD_MAPPING_THREADS", n_threads)
     monkeypatch.setattr(gmc, "_MIN_ROWS_PER_TASK", 64)  # many tasks, including tiny phases
+    monkeypatch.setattr(gmc, "_MIN_THREADED_ROWS", 0)
+    pools = []
+    orig_get_pool = gmc._get_pool
+    monkeypatch.setattr(gmc, "_get_pool", lambda n: pools.append(n) or orig_get_pool(n))
     grid = gmc.get_global_min_grid(si, 60)
     for T in (500., 1234.5, 2500.):
         sv = np.array([1.0, 101325., T])
@@ -154,6 +158,7 @@ def test_global_min_grid_threads_bit_identical(load_database, monkeypatch, n_thr
             dof = np.ascontiguousarray(np.concatenate([np.tile(sv, (e.n_pts, 1)), e.pts], axis=1))
             e.pr.prop_2d(expected, dof, b"GM")
             np.testing.assert_array_equal(gm[e.start:e.end], expected)
+    assert len(pools) == (0 if n_threads == "1" else 3)
 
 
 @select_database("alcrni.tdb")
@@ -163,6 +168,7 @@ def test_global_min_grid_non_reentrant_backend_falls_back(load_database, monkeyp
     si = _system_info(dbf, ALCRNI_COMPS, sorted(dbf.phases))
     monkeypatch.setenv("PYCALPHAD_MAPPING_THREADS", "4")
     monkeypatch.setattr(gmc, "_MIN_ROWS_PER_TASK", 64)
+    monkeypatch.setattr(gmc, "_MIN_THREADED_ROWS", 0)
     grid = gmc.get_global_min_grid(si, 60)
     sv = np.array([1.0, 101325., 1100.])
     _, threaded = grid.evaluate(sv, tuple(sv))

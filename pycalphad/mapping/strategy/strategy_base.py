@@ -13,6 +13,7 @@ from pycalphad.core.composition_set import CompositionSet
 from pycalphad.mapping.primitives import ZPFLine, NodeQueue, Node, Point, ExitHint, Direction, MIN_COMPOSITION, ZPFState
 from pycalphad.mapping.starting_points import point_from_equilibrium
 import pycalphad.mapping.zpf_equilibrium as zeq
+from pycalphad.mapping._global_min_cache import mapping_session
 import pycalphad.mapping.zpf_checks as zchk
 import pycalphad.mapping.utils as map_utils
 
@@ -281,13 +282,15 @@ class MapStrategy:
         # And if we already have zpf lines, then assume we do not need to
         # generate starting points (this assumes that the user has ran
         # do_map once and intends to add a starting point to run do_map again)
-        if len(self.node_queue.nodes) == 0 and len(self.zpf_lines) == 0:
-            self.generate_automatic_starting_points()
-        finished = False
-        n = 0
-        while (not finished) and (max_iter == -1 or n < max_iter):
-            finished = self.iterate()
-            n += 1
+        # The global-minimum sample grids are cached for the duration of the mapping
+        with mapping_session(self.system_info):
+            if len(self.node_queue.nodes) == 0 and len(self.zpf_lines) == 0:
+                self.generate_automatic_starting_points()
+            finished = False
+            n = 0
+            while (not finished) and (max_iter == -1 or n < max_iter):
+                finished = self.iterate()
+                n += 1
         self._mapping_complete = finished
 
     def _continue_zpf_line(self):

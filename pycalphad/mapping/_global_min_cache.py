@@ -1,5 +1,6 @@
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 import threading
 
 import numpy as np
@@ -15,6 +16,7 @@ from pycalphad.property_framework.metaproperties import DormantPhase
 
 _CACHE_LOCK = threading.Lock()
 _GRID_ATTR = "_mapping_global_min_grids"
+_SESSIONS_ATTR = "_mapping_global_min_sessions"
 _MAX_GM_CACHE_BYTES = 64 * 1024 * 1024
 _ZERO_EQ_SOLN = np.zeros(1, dtype=np.float64)
 
@@ -298,3 +300,28 @@ def get_global_min_grid(system_info: dict, pdens: int):
         local_cache[pdens] = (ident, grid)
     return grid
 
+
+@contextmanager
+def mapping_session(system_info: dict):
+    """Keep the grids of system_info's PhaseRecordFactory while mapping runs (sessions nest,
+    e.g. the step maps that find starting points share the factory) and release them, with
+    their GM caches, when the outermost session ends."""
+    phase_records = system_info.get("phase_records") if system_info is not None else None
+    if phase_records is not None:
+        with _CACHE_LOCK:
+            try:
+                setattr(phase_records, _SESSIONS_ATTR, getattr(phase_records, _SESSIONS_ATTR, 0) + 1)
+            except AttributeError:
+                phase_records = None
+    try:
+        yield
+    finally:
+        if phase_records is not None:
+            with _CACHE_LOCK:
+                n = getattr(phase_records, _SESSIONS_ATTR) - 1
+                setattr(phase_records, _SESSIONS_ATTR, n)
+                if n == 0:
+                    grids = getattr(phase_records, _GRID_ATTR, None)
+                    if grids is not None:
+                        grids.clear()
+            system_info.pop("_global_min_grid_cache", None)

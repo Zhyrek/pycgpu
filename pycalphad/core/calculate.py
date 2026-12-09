@@ -146,13 +146,14 @@ def _sample_phase_constitution(model, sampler, fixed_grid, pdens, phase_local_co
     if (fixed_grid is True) and not linearly_constrained_space:
         # Sample along the edges of the endmembers
         # These constitution space edges are often the equilibrium points!
-        em_pairs = list(itertools.combinations(points, 2))[:MAX_ENDMEMBER_PAIRS]
-        if len(em_pairs) > 0:
-            lingrid = np.linspace(0, 1, int(min(pdens, MAX_EXTRA_POINTS/len(em_pairs))))
-            extra_points = [first_em * lingrid[np.newaxis].T +
-                            second_em * lingrid[::-1][np.newaxis].T
-                            for first_em, second_em in em_pairs]
-            points = np.concatenate(list(itertools.chain([points], extra_points)))
+        # Pairs in itertools.combinations order, vectorized: the same products and sums for every element
+        first_idx, second_idx = np.triu_indices(points.shape[0], k=1)
+        first_idx, second_idx = first_idx[:MAX_ENDMEMBER_PAIRS], second_idx[:MAX_ENDMEMBER_PAIRS]
+        if len(first_idx) > 0:
+            lingrid = np.linspace(0, 1, int(min(pdens, MAX_EXTRA_POINTS/len(first_idx))))
+            extra_points = (points[first_idx][:, np.newaxis, :] * lingrid[np.newaxis, :, np.newaxis] +
+                            points[second_idx][:, np.newaxis, :] * lingrid[::-1][np.newaxis, :, np.newaxis])
+            points = np.concatenate((points, extra_points.reshape(-1, points.shape[-1])))
     # Sample composition space for more points
     if sum(sublattice_dof) > len(sublattice_dof):
         if linearly_constrained_space:
@@ -186,7 +187,8 @@ def _sample_phase_constitution(model, sampler, fixed_grid, pdens, phase_local_co
 
     # Filter out nan's that may have slipped in if we sampled too high a vacancy concentration
     # Issues with this appear to be platform-dependent
-    points = points[~np.isnan(points).any(axis=-1)]
+    nan_rows = np.isnan(points).any(axis=-1)
+    points = points[~nan_rows] if nan_rows.any() else np.ascontiguousarray(points)
     # Ensure that points has the correct dimensions and dtype
     points = np.atleast_2d(np.asarray(points, dtype=np.float64))
     return points

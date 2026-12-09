@@ -545,3 +545,52 @@ def test_calculate_dof_state_variable_width_matches_phase_record(load_database):
     # Leading dims are the supplied state variables (N, T); trailing dim is 'points'.
     n_statevar_dims = res.GM.values.ndim - 1
     assert n_statevar_dims == prf["LIQUID"].num_statevars == len(prf.state_variables)
+
+
+def test_halton_cache_returns_fresh_copies():
+    "Cached Halton sequences equal freshly computed ones, and callers can modify what they get"
+    from pycalphad.core import halton as halton_module
+    fresh = halton_module._halton(5, 300)
+    first = halton_module.halton(5, 300)
+    second = halton_module.halton(5, 300)
+    np.testing.assert_array_equal(first, fresh)
+    np.testing.assert_array_equal(second, fresh)
+    assert first is not second
+    first[:] = -1
+    np.testing.assert_array_equal(halton_module.halton(5, 300), fresh)
+    # Every argument is part of the key
+    np.testing.assert_array_equal(halton_module.halton(5, 300, scramble=False), halton_module._halton(5, 300, scramble=False))
+    np.testing.assert_array_equal(halton_module.halton(3, 300, primes=[5, 7, 11]), halton_module._halton(3, 300, primes=[5, 7, 11]))
+    np.testing.assert_array_equal(halton_module.halton(5, 301), halton_module._halton(5, 301))
+
+
+def test_halton_cache_is_bounded(monkeypatch):
+    from pycalphad.core import halton as halton_module
+    monkeypatch.setattr(halton_module, '_HALTON_CACHE_BYTES', 64 * 1024)
+    monkeypatch.setattr(halton_module, '_halton_cache', type(halton_module._halton_cache)())
+    monkeypatch.setattr(halton_module, '_halton_cache_bytes', 0)
+    for nbpts in range(100, 2100, 100):
+        halton_module.halton(4, nbpts)
+    assert halton_module._halton_cache_bytes <= 64 * 1024
+    assert sum(a.nbytes for a in halton_module._halton_cache.values()) == halton_module._halton_cache_bytes
+
+
+@select_database("mc_fecocrnbti.tdb")
+def test_endmember_pair_sampling_matches_pairwise_construction(load_database):
+    "Points along every endmember pair, built pairwise as itertools.combinations orders them"
+    import itertools
+    from pycalphad.core.calculate import _sample_phase_constitution
+    from pycalphad.core.constants import MAX_ENDMEMBER_PAIRS, MAX_EXTRA_POINTS
+    from pycalphad.core.utils import endmember_matrix
+    dbf = load_database()
+    comps = ['CO', 'CR', 'FE', 'NB', 'NI', 'TI', 'VA']
+    mod = Model(dbf, comps, 'BCC_A2')
+    sampled = _sample_phase_constitution(mod, lambda *args, **kwargs: np.empty((0, len(mod.site_fractions))), True, 20, {})
+    sublattice_dof = [len(subl) for subl in mod.constituents]
+    vacancy_indices = [[idx for idx, spec in enumerate(sorted(set(subl))) if spec.number_of_atoms == 0] for subl in mod.constituents]
+    endmembers = endmember_matrix(sublattice_dof, vacancy_indices=vacancy_indices)
+    em_pairs = list(itertools.combinations(endmembers, 2))[:MAX_ENDMEMBER_PAIRS]
+    lingrid = np.linspace(0, 1, int(min(20, MAX_EXTRA_POINTS/len(em_pairs))))
+    expected = np.concatenate([endmembers] + [first * lingrid[np.newaxis].T + second * lingrid[::-1][np.newaxis].T
+                                              for first, second in em_pairs])
+    assert sampled.tobytes() == expected.tobytes()

@@ -3,7 +3,7 @@ Tests of the solver's internal caches and shortcuts: they must not change any re
 """
 import numpy as np
 import pytest
-from pycalphad import equilibrium, variables as v
+from pycalphad import Model, equilibrium, variables as v
 from pycalphad.codegen.phase_record_factory import PhaseRecordFactory
 from pycalphad.core.composition_set import CompositionSet
 from pycalphad.core.minimizer import SystemSpecification, _clear_condition_svd_cache
@@ -84,13 +84,21 @@ def test_condition_decomposition_cache_is_independent_of_values(load_database):
                                                   {v.T: 1273, v.P: 101325, v.N: 1, v.X('AL'): x, v.X('CR'): 0.1})))
 
 
+class _OwnMolesModel(Model):
+    "A model with its own moles(), for which linearity is checked symbolically"
+    def moles(self, species, per_formula_unit=False):
+        return super().moles(species, per_formula_unit=per_formula_unit)
+
+
+@pytest.mark.parametrize('model_class', [Model, _OwnMolesModel])
 @select_database("KLiNdCl.tdb")
-def test_formula_moles_linearity_detection(load_database):
+def test_formula_moles_linearity_detection(load_database, model_class):
     "The mole Hessians are only skipped when the moles are linear, and are then exactly zero"
     dbf = load_database()
     comps = ['K', 'ND', 'CL', 'VA']
     phases = ['IONIC_LIQUID', 'HALITE', 'K2NDCL5']
-    models = instantiate_models(dbf, comps, phases)
+    models = instantiate_models(dbf, comps, phases, model=model_class)
+    assert all(type(models[name]) is model_class for name in phases)
     prf = PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], models)
     assert not prf.get('IONIC_LIQUID')._formula_moles_are_linear()
     for phase_name in ('HALITE', 'K2NDCL5'):

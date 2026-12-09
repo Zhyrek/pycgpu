@@ -408,9 +408,14 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
         (so their Hessians, which the solver would otherwise evaluate every iteration, are zero).
         Not the case for, e.g., the ionic liquid model, whose site ratios depend on site fractions.
         """
+        from pycalphad.model import Model
         try:
             mod = self.phase_record_factory.models[self.phase_name]
             dof_symbols = set(self.state_variables) | set(mod.site_fractions)
+            if type(mod).moles is Model.moles:
+                # Model.moles(per_formula_unit=True) is a sum of site ratio * constant * site fraction terms
+                return all(dof_symbols.isdisjoint(getattr(site_ratio, 'free_symbols', ()))
+                           for site_ratio in mod.site_ratios)
             for element_name in self.nonvacant_elements:
                 moles = mod.moles(element_name, per_formula_unit=True)
                 for symbol in dof_symbols:

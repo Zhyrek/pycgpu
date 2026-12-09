@@ -31,6 +31,7 @@ from pycalphad.core.cache import cacheit, lru_cache
 from pycalphad.core.utils import wrap_symbol
 from symengine import Add, Basic, ComplexDouble, Piecewise, sympify, lambdify, I, zoo, oo, have_llvm
 from collections import namedtuple
+from threading import Lock
 
 BuildFunctionsResult = namedtuple('BuildFunctionsResult', ['func', 'grad', 'hess'])
 ConstraintFunctions = namedtuple('ConstraintFunctions', ['cons_func', 'cons_jac', 'cons_hess'])
@@ -94,6 +95,89 @@ def _canonical_real_graph(expr):
     return rebuild(sympify(expr))
 
 
+def _lambdify_options_key(options):
+    "The lambdify keyword arguments for user options, and a hashable key for them."
+    options = _get_lambidfy_options(dict(options) if options is not None else None)
+    return options, tuple(sorted(options.items(), key=lambda kv: kv[0]))
+
+
+# Compiled functions whose outputs are all numbers (e.g. the gradient of a linear function, or a
+# zero Hessian) do not depend on their inputs, so one compiled function serves every request with
+# the same constants, number of inputs and lambdify options.
+_constant_functions = {}
+_constant_functions_lock = Lock()
+
+
+def _constant_key(exprs):
+    "Hashable exact form of a (nested) list of expressions if they are all numbers, else None."
+    out = []
+    for e in exprs:
+        if isinstance(e, (list, tuple)):
+            k = _constant_key(e)
+        else:
+            k = (type(e).__name__, e) if e.is_Number else None
+        if k is None:
+            return None
+        out.append(k)
+    return tuple(out)
+
+
+def _compile(inp, exprs, options):
+    "lambdify(inp, exprs, **options), sharing compiled functions whose outputs are all numbers."
+    options, options_key = _lambdify_options_key(options)
+    constants = _constant_key(exprs)
+    if constants is not None:
+        key = (len(inp), constants, options_key)
+        with _constant_functions_lock:
+            func = _constant_functions.get(key)
+            if func is None:
+                func = _constant_functions[key] = lambdify(inp, exprs, **options)
+        return func
+    return lambdify(inp, exprs, **options)
+
+
+class _GraphFunctions:
+    """The function, gradient and Hessian of one expression, each compiled the first time it is requested.
+
+    Requests for only the function, only the gradient, etc., of the same expression share one compile
+    of each piece. Every piece is compiled from the same canonical graph exactly as before.
+    """
+    def __init__(self, symengine_graph, inp, wrt):
+        self.inp = inp
+        self.wrt = wrt
+        self.graph = _canonical_real_graph(symengine_graph)
+        self._grad_graphs = None
+        self._compiled = {}
+        self._lock = Lock()
+
+    def _get_grad_graphs(self):
+        if self._grad_graphs is None:
+            self._grad_graphs = [self.graph.diff(w).xreplace({zoo: oo}) for w in self.wrt]
+        return self._grad_graphs
+
+    def get(self, kind, options=None):
+        "Compiled 'func', 'grad' or 'hess', built with the given lambdify options."
+        key = (kind, _lambdify_options_key(options)[1])
+        with self._lock:
+            out = self._compiled.get(key)
+            if out is None:
+                if kind == 'func':
+                    exprs = [self.graph]
+                elif kind == 'grad':
+                    exprs = self._get_grad_graphs()
+                elif kind == 'hess':
+                    exprs = _hessian(self._get_grad_graphs(), self.wrt)
+                else:
+                    raise ValueError(kind)
+                out = self._compiled[key] = _compile(self.inp, exprs, options)
+        return out
+
+
+@lru_cache(maxsize=512)
+def _graph_functions(symengine_graph, inp, wrt):
+    return _GraphFunctions(symengine_graph, inp, wrt)
+
+
 @lru_cache(maxsize=512)
 def build_functions(symengine_graph, variables, parameters=None, wrt=None,
                     include_obj=True, include_grad=False, include_hess=False,
@@ -155,15 +239,24 @@ def build_functions(symengine_graph, variables, parameters=None, wrt=None,
     # replacement is assumed to be cheap enough that it's safer to replace the
     # complex values and pay the minor time penalty.
     inp = sympify(variables + parameters)
-    graph = _canonical_real_graph(symengine_graph)
-    func = lambdify(inp, [graph], **_get_lambidfy_options(func_options))
-    if include_grad or include_hess:
-        grad_graphs = list(graph.diff(w).xreplace({zoo: oo}) for w in wrt)
-        if include_grad:
-            grad = lambdify(inp, grad_graphs, **_get_lambidfy_options(grad_options))
-        if include_hess:
-            hess = lambdify(inp, _hessian(grad_graphs, wrt), **_get_lambidfy_options(hess_options))
+    graph_functions = _graph_functions(symengine_graph, tuple(inp), tuple(wrt))
+    func = graph_functions.get('func', func_options)
+    if include_grad:
+        grad = graph_functions.get('grad', grad_options)
+    if include_hess:
+        hess = graph_functions.get('hess', hess_options)
     return BuildFunctionsResult(func=func, grad=grad, hess=hess)
+
+
+def _clear_build_functions_caches(_clear_outer=build_functions.cache_clear):
+    "Clear build_functions' cache and the shared compiled pieces behind it."
+    _clear_outer()
+    _graph_functions.cache_clear()
+    with _constant_functions_lock:
+        _constant_functions.clear()
+
+
+build_functions.cache_clear = _clear_build_functions_caches
 
 
 @cacheit
@@ -214,8 +307,8 @@ def build_constraint_functions(variables, constraints, parameters=None, func_opt
     constraint_func = lambdify(inp, [graph], **_get_lambidfy_options(func_options))
 
     grad_graphs = list(list(c.diff(w).xreplace({zoo: oo}) for w in wrt) for c in graph)
-    jacobian_func = lambdify(inp, grad_graphs, **_get_lambidfy_options(jac_options))
+    jacobian_func = _compile(inp, grad_graphs, jac_options)
 
     hess_graphs = [_hessian(c, wrt) for c in grad_graphs]
-    hessian_func = lambdify(inp, hess_graphs, **_get_lambidfy_options(hess_options))
+    hessian_func = _compile(inp, hess_graphs, hess_options)
     return ConstraintFunctions(cons_func=constraint_func, cons_jac=jacobian_func, cons_hess=hessian_func)

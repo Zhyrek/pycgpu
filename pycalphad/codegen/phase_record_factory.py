@@ -37,12 +37,13 @@ class PhaseRecordFactory(object):
         return cfuncs
 
     @lru_cache()
-    def get_phase_formula_moles_element(self, phase_name, element_name, per_formula_unit=True):
+    def get_phase_formula_moles_element(self, phase_name, element_name, per_formula_unit=True,
+                                        include_grad=True, include_hess=True):
         mod = self.models[phase_name]
         # TODO: In principle, we should also check for undefs in mod.moles()
         return build_functions(mod.moles(element_name, per_formula_unit=per_formula_unit),
                                self.state_variables + mod.site_fractions,
-                               include_obj=True, include_grad=True, include_hess=True,
+                               include_obj=True, include_grad=include_grad, include_hess=include_hess,
                                parameters=self.param_symbols)
 
     @lru_cache()

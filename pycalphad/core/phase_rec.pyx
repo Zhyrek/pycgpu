@@ -97,27 +97,27 @@ cdef class FastFunctionFactory:
 
     cpdef FastFunction get_mole_fraction_func(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).func)
+                                element_name, per_formula_unit=False, include_grad=False, include_hess=False).func)
 
     cpdef FastFunction get_mole_fraction_grad(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).grad)
+                                element_name, per_formula_unit=False, include_hess=False).grad)
 
     cpdef FastFunction get_mole_fraction_hess(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).hess)
+                                element_name, per_formula_unit=False, include_grad=False).hess)
 
     cpdef FastFunction get_mole_formula_func(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).func)
+                                element_name, per_formula_unit=True, include_grad=False, include_hess=False).func)
 
     cpdef FastFunction get_mole_formula_grad(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).grad)
+                                element_name, per_formula_unit=True, include_hess=False).grad)
 
     cpdef FastFunction get_mole_formula_hess(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).hess)
+                                element_name, per_formula_unit=True, include_grad=False).hess)
 
 @cython.boundscheck(False)
 @cython.wraparound(False)

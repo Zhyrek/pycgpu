@@ -136,3 +136,73 @@ def test_equal_energies_from_different_databases_compile_identically(load_databa
         build_functions.cache_clear()
         out.append(build_functions(mod.GM, [v.N, v.P, v.T] + mod.site_fractions).func(points))
     np.testing.assert_array_equal(out[0], out[1])
+
+
+def _count_lambdify(monkeypatch):
+    import pycalphad.codegen.sympydiff_utils as su
+    calls = []
+    real_lambdify = su.lambdify
+    def counting_lambdify(*args, **kwargs):
+        calls.append(args[1])
+        return real_lambdify(*args, **kwargs)
+    monkeypatch.setattr(su, 'lambdify', counting_lambdify)
+    return calls
+
+
+@select_database("alcrni.tdb")
+def test_build_functions_compiles_each_piece_once(load_database, monkeypatch):
+    "Separate requests for the function, gradient and Hessian of one expression compile each piece once."
+    dbf = load_database()
+    mod = Model(dbf, ['AL', 'CR', 'NI', 'VA'], 'LIQUID')
+    variables = [v.N, v.P, v.T] + mod.site_fractions
+    build_functions.cache_clear()
+    calls = _count_lambdify(monkeypatch)
+    only_func = build_functions(mod.GM, variables)
+    assert len(calls) == 1 and only_func.grad is None and only_func.hess is None
+    with_grad = build_functions(mod.GM, variables, include_grad=True)
+    with_hess = build_functions(mod.GM, variables, include_hess=True)
+    assert len(calls) == 3
+    assert with_grad.func is only_func.func and with_hess.func is only_func.func
+    assert with_hess.grad is None
+    # the pieces evaluate as a direct build of everything at once does
+    build_functions.cache_clear()
+    everything = build_functions(mod.GM, variables, include_grad=True, include_hess=True)
+    assert len(calls) == 6
+    point = np.array([1, 101325, 1300, 0.2, 0.3, 0.5])
+    np.testing.assert_array_equal(only_func.func(point), everything.func(point))
+    np.testing.assert_array_equal(with_grad.grad(point), everything.grad(point))
+    np.testing.assert_array_equal(with_hess.hess(point), everything.hess(point))
+
+
+def test_constant_outputs_share_compiled_functions(monkeypatch):
+    "Functions whose outputs are all numbers are compiled once per (constants, number of inputs, options)."
+    from symengine import Symbol, Integer, Float
+    x, y, z = Symbol('x'), Symbol('y'), Symbol('z')
+    build_functions.cache_clear()
+    calls = _count_lambdify(monkeypatch)
+    lin1 = build_functions(2 * x + 3 * y, [x, y], include_grad=True, include_hess=True)
+    lin2 = build_functions(2 * y + 3 * x, [y, x], include_grad=True, include_hess=True)
+    # each function and gradient is compiled; the zero Hessian is shared
+    assert lin1.hess is lin2.hess
+    assert lin1.grad is lin2.grad  # [2, 3] for both
+    assert len(calls) == 4
+    np.testing.assert_array_equal(lin1.grad([5., 7.]), [2., 3.])
+    np.testing.assert_array_equal(lin1.hess([5., 7.]), [[0., 0.], [0., 0.]])
+    # other constants, another number of inputs, or other options are not shared
+    lin3 = build_functions(3 * x + 2 * y, [x, y], include_grad=True)
+    assert lin3.grad is not lin1.grad
+    np.testing.assert_array_equal(lin3.grad([5., 7.]), [3., 2.])
+    lin4 = build_functions(2 * x + 3 * y + 0 * z, [x, y, z], include_hess=True)
+    assert lin4.hess is not lin1.hess
+    assert np.asarray(lin4.hess(np.array([1., 2., 3.]))).shape == (3, 3)
+    lambda_hess = build_functions(2 * x + 3 * y, [x, y], include_hess=True, hess_options={'backend': 'lambda'}).hess
+    assert lambda_hess is not lin1.hess
+    # an integer and a float constant are distinct
+    f_int = build_functions(2 * x, [x], include_grad=True).grad
+    f_float = build_functions(Float(2.0) * x, [x], include_grad=True).grad
+    assert f_int is not f_float
+    # clearing the cache clears the shared functions too
+    n = len(calls)
+    build_functions.cache_clear()
+    assert build_functions(2 * x + 3 * y, [x, y], include_hess=True).hess is not lin1.hess
+    assert len(calls) == n + 2

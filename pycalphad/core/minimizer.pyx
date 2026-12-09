@@ -400,6 +400,14 @@ cdef bint has_overridden_hooks(SystemSpecification spec, SystemState state):
     return getattr(type(state), 'recompute') is not getattr(SystemState, 'recompute')
 
 
+# SystemSpecification: decomposition of the prescribed mole fraction conditions, by coefficients
+cdef dict _CONDITION_SVD_CACHE = {}
+
+def _clear_condition_svd_cache():
+    "For tests"
+    _CONDITION_SVD_CACHE.clear()
+
+
 cdef class SystemSpecification:
     def __init__(self, int num_statevars, int num_components, double prescribed_system_amount,
                    double[::1] initial_chemical_potentials, double[:, ::1] prescribed_mole_fraction_coefficients,
@@ -428,22 +436,34 @@ cdef class SystemSpecification:
         # undetermined component are not covered by those tests and are
         # checked directly as row residuals.
         num_conditions = self.prescribed_mole_fraction_rhs.shape[0]
-        condition_matrix = np.empty((num_conditions + 1, num_components))
-        condition_matrix[:num_conditions, :] = self.prescribed_mole_fraction_coefficients
-        condition_matrix[num_conditions, :] = 1.0
+        coefficients = np.asarray(self.prescribed_mole_fraction_coefficients)
+        # The decomposition depends only on the coefficients, which are the same for every point of a
+        # calculation, while the right-hand side changes. Cached results are never modified.
+        cache_key = (num_components, coefficients.shape, coefficients.tobytes())
+        cached = _CONDITION_SVD_CACHE.get(cache_key)
+        if cached is None:
+            condition_matrix = np.empty((num_conditions + 1, num_components))
+            condition_matrix[:num_conditions, :] = coefficients
+            condition_matrix[num_conditions, :] = 1.0
+            u, singular_values, vt = np.linalg.svd(condition_matrix)
+            rank = int(np.sum(singular_values > max(condition_matrix.shape) * np.finfo(np.float64).eps * singular_values[0]))
+            # A component is determined iff no null space direction of the conditions can change it
+            determined_components = ~np.any(np.abs(vt[rank:]) > 1e-10, axis=0)
+            undetermined_coefficients = coefficients[:, ~determined_components]
+            cached = (u, singular_values, vt, rank, np.nonzero(determined_components)[0],
+                      np.nonzero(np.any(np.abs(undetermined_coefficients) > 1e-14, axis=1))[0])
+            if len(_CONDITION_SVD_CACHE) >= 256:
+                _CONDITION_SVD_CACHE.clear()
+            _CONDITION_SVD_CACHE[cache_key] = cached
+        u, singular_values, vt, rank, determined_idx, undetermined_rows = cached
         condition_rhs = np.empty(num_conditions + 1)
         condition_rhs[:num_conditions] = self.prescribed_mole_fraction_rhs
         condition_rhs[num_conditions] = 1.0
-        u, singular_values, vt = np.linalg.svd(condition_matrix)
-        rank = int(np.sum(singular_values > max(condition_matrix.shape) * np.finfo(np.float64).eps * singular_values[0]))
         # Minimum-norm least-squares solution of the conditions; unique for determined components
         target_mole_fractions = vt[:rank].T @ ((u[:, :rank].T @ condition_rhs) / singular_values[:rank])
-        # A component is determined iff no null space direction of the conditions can change it
-        determined_components = ~np.any(np.abs(vt[rank:]) > 1e-10, axis=0)
-        self.determined_component_indices = np.array(np.nonzero(determined_components)[0], dtype=np.int32)
-        self.determined_component_mole_fractions = target_mole_fractions[np.nonzero(determined_components)[0]]
-        undetermined_coefficients = np.array(self.prescribed_mole_fraction_coefficients)[:, ~determined_components]
-        self.undetermined_condition_row_indices = np.array(np.nonzero(np.any(np.abs(undetermined_coefficients) > 1e-14, axis=1))[0], dtype=np.int32)
+        self.determined_component_indices = np.array(determined_idx, dtype=np.int32)
+        self.determined_component_mole_fractions = target_mole_fractions[determined_idx]
+        self.undetermined_condition_row_indices = np.array(undetermined_rows, dtype=np.int32)
 
     def __getstate__(self):
         return (self.num_statevars, self.num_components, self.prescribed_system_amount,

@@ -154,50 +154,62 @@ def _solve_eq_at_conditions(properties, phase_records, grid, conds_keys, state_v
     prop_Y_values = properties.Y
     prop_GM_values = properties.GM
     str_state_variables = [str(k) for k in state_variables if str(k) in grid.coords.keys()]
+    # Lookups that are the same for every point, done once
+    conds_coords = [properties.coords[str(b)] for b in conds_keys]
+    local_positions = [i for i, key in enumerate(conds_keys) if getattr(key, 'phase_name', None) is not None]
+    sv_positions = [i for i, key in enumerate(conds_keys) if (str(key) in str_state_variables)]
+    sv_condition_keys = [state_variables[str_state_variables.index(key)] for key in str_state_variables]
+    x_condition_keys = [key for key in conds_keys if str(key).startswith('X_')]
+    # Free state variables (P, T, etc.) listed in the results
+    # The LightDataset interface is not clear here
+    free_sv_outputs = [(sv_idx, properties.data_vars[ssv][1]) for sv_idx, ssv in enumerate(str_state_variables)
+                       if properties.data_vars.get(ssv, None) is not None]
     it = np.nditer(prop_GM_values, flags=['multi_index'])
 
     while not it.finished:
         # A lot of this code relies on cur_conds being ordered!
         converged = False
         changed_phases = False
+        multi_index = it.multi_index
         cur_conds = OrderedDict(zip(conds_keys,
-                                    [np.asarray(properties.coords[str(b)][a], dtype=np.float64)
-                                     for a, b in zip(it.multi_index, conds_keys)]))
+                                    [np.asarray(coords[a], dtype=np.float64)
+                                     for a, coords in zip(multi_index, conds_coords)]))
         # assume 'points' and other dimensions (internal dof, etc.) always follow
-        local_idx = [it.multi_index[i] for i, key in enumerate(conds_keys)
-                     if getattr(key, 'phase_name', None) is not None]
-        sv_idx = [it.multi_index[i] for i, key in enumerate(conds_keys)
-                  if (str(key) in str_state_variables)]
-        curr_idx = local_idx + sv_idx
-        state_variable_values = [cur_conds[state_variables[str_state_variables.index(key)]] for key in str_state_variables]
-        state_variable_values = np.array(state_variable_values)
+        curr_idx = [multi_index[i] for i in local_positions] + [multi_index[i] for i in sv_positions]
+        state_variable_values = np.array([cur_conds[key] for key in sv_condition_keys])
+        # Views of this point's results
+        point_MU = prop_MU_values[multi_index]
+        point_NP = prop_NP_values[multi_index]
+        point_Phase = prop_Phase_values[multi_index]
+        point_X = prop_X_values[multi_index]
+        point_Y = prop_Y_values[multi_index]
         # sum of independently specified components
-        indep_sum = np.sum([float(val) for i, val in cur_conds.items() if str(i).startswith('X_')])
+        indep_sum = np.sum([float(cur_conds[key]) for key in x_condition_keys])
         if indep_sum > 1:
             # Sum of independent component mole fractions greater than one
             # Skip this condition set
             # We silently allow this to make 2-D composition mapping easier
-            prop_MU_values[it.multi_index] = np.nan
-            prop_NP_values[it.multi_index + np.index_exp[:]] = np.nan
-            prop_Phase_values[it.multi_index + np.index_exp[:]] = ''
-            prop_X_values[it.multi_index + np.index_exp[:]] = np.nan
-            prop_Y_values[it.multi_index] = np.nan
-            prop_GM_values[it.multi_index] = np.nan
+            point_MU[...] = np.nan
+            point_NP[:] = np.nan
+            point_Phase[:] = ''
+            point_X[:] = np.nan
+            point_Y[...] = np.nan
+            prop_GM_values[multi_index] = np.nan
             it.iternext()
             continue
 
         composition_sets = []
-        for phase_idx, phase_name in enumerate(prop_Phase_values[it.multi_index]):
+        for phase_idx, phase_name in enumerate(point_Phase):
             if phase_name == '' or phase_name == '_FAKE_':
                 continue
             phase_record = phase_records[phase_name]
-            sfx = prop_Y_values[it.multi_index + np.index_exp[phase_idx, :phase_record.phase_dof]]
-            phase_amt = prop_NP_values[it.multi_index + np.index_exp[phase_idx]]
+            sfx = point_Y[phase_idx, :phase_record.phase_dof]
+            phase_amt = point_NP[phase_idx]
             phase_amt = max(phase_amt, MIN_PHASE_FRACTION)
             compset = CompositionSet(phase_record)
             compset.update(sfx, phase_amt, state_variable_values)
             composition_sets.append(compset)
-        chemical_potentials = prop_MU_values[it.multi_index]
+        chemical_potentials = point_MU
         add_nearly_stable(composition_sets, phase_records, grid, curr_idx, chemical_potentials,
                           state_variable_values, -1000, verbose)
         phase_amt_sum = 0.0
@@ -229,37 +241,34 @@ def _solve_eq_at_conditions(properties, phase_records, grid, conds_keys, state_v
         if converged:
             if verbose:
                 print('Composition Sets', composition_sets)
-            prop_MU_values[it.multi_index] = chemical_potentials
-            prop_Phase_values[it.multi_index] = ''
-            prop_NP_values[it.multi_index + np.index_exp[:len(composition_sets)]] = [compset.NP for compset in composition_sets]
-            prop_NP_values[it.multi_index + np.index_exp[len(composition_sets):]] = np.nan
-            prop_Y_values[it.multi_index] = np.nan
-            prop_X_values[it.multi_index + np.index_exp[:]] = 0
-            prop_GM_values[it.multi_index] = 0
+            point_MU[...] = chemical_potentials
+            point_Phase[:] = ''
+            point_NP[:len(composition_sets)] = [compset.NP for compset in composition_sets]
+            point_NP[len(composition_sets):] = np.nan
+            point_Y[...] = np.nan
+            point_X[:] = 0
+            prop_GM_values[multi_index] = 0
             # Copy out any free state variables (P, T, etc.)
             # All CompositionSets should have equal state variable values, so we copy from the first one
-            for sv_idx, ssv in enumerate(str_state_variables):
-                # If the state variable is listed as a free variable in our results
-                # The LightDataset interface is not clear here
-                if properties.data_vars.get(ssv, None) is not None:
-                    properties.data_vars[ssv][1][it.multi_index] = composition_sets[0].dof[sv_idx]
+            for sv_idx, sv_values in free_sv_outputs:
+                sv_values[multi_index] = composition_sets[0].dof[sv_idx]
             for phase_idx in range(len(composition_sets)):
-                prop_Phase_values[it.multi_index + np.index_exp[phase_idx]] = composition_sets[phase_idx].phase_record.phase_name
-            for phase_idx in range(len(composition_sets), prop_Phase_values.shape[-1]):
-                prop_Phase_values[it.multi_index + np.index_exp[phase_idx]] = ''
-                prop_X_values[it.multi_index + np.index_exp[phase_idx, :]] = np.nan
+                point_Phase[phase_idx] = composition_sets[phase_idx].phase_record.phase_name
+            for phase_idx in range(len(composition_sets), point_Phase.shape[-1]):
+                point_Phase[phase_idx] = ''
+                point_X[phase_idx, :] = np.nan
             for phase_idx in range(len(composition_sets)):
                 compset = composition_sets[phase_idx]
-                prop_Y_values[it.multi_index + np.index_exp[phase_idx, :compset.phase_record.phase_dof]] = \
+                point_Y[phase_idx, :compset.phase_record.phase_dof] = \
                     compset.dof[len(compset.phase_record.state_variables):]
-                prop_X_values[it.multi_index + np.index_exp[phase_idx, :]] = compset.X
-                prop_GM_values[it.multi_index] += compset.NP * compset.energy
+                point_X[phase_idx, :] = compset.X
+                prop_GM_values[multi_index] += compset.NP * compset.energy
         else:
-            prop_MU_values[it.multi_index] = np.nan
-            prop_NP_values[it.multi_index] = np.nan
-            prop_X_values[it.multi_index] = np.nan
-            prop_Y_values[it.multi_index] = np.nan
-            prop_GM_values[it.multi_index] = np.nan
-            prop_Phase_values[it.multi_index] = ''
+            point_MU[...] = np.nan
+            point_NP[...] = np.nan
+            point_X[...] = np.nan
+            point_Y[...] = np.nan
+            prop_GM_values[multi_index] = np.nan
+            point_Phase[...] = ''
         it.iternext()
     return properties

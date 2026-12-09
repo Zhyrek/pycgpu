@@ -3,7 +3,10 @@ from collections import OrderedDict, Counter, defaultdict
 from copy import copy
 from pycalphad.property_framework.computed_property import JanssonDerivative
 import pycalphad.variables as v
-from pycalphad.core.utils import unpack_species, unpack_condition, unpack_phases, filter_phases, instantiate_models
+from pycalphad.core.utils import unpack_species, unpack_condition, unpack_phases, filter_phases, instantiate_models, \
+    extract_parameters, get_state_variables
+from pycalphad.core.cache import db_cache_get, db_cache_put
+import threading
 from pycalphad import calculate
 from pycalphad.core.starting_point import starting_point
 from pycalphad.codegen.phase_record_factory import PhaseRecordFactory
@@ -87,7 +90,7 @@ class TypedField:
     This class is designed to be used in scenarios (like `Workspace`) where one needs to implement an observer pattern. It enables the tracking of changes in attribute values and notifies dependent attributes of any updates.
     """
 
-    def __init__(self, default_factory=None, depends_on=None):
+    def __init__(self, default_factory=None, depends_on=None, fast_type=None):
         """
         Attributes
         ----------
@@ -98,6 +101,7 @@ class TypedField:
         """
         self.default_factory = default_factory
         self.depends_on = depends_on
+        self.fast_type = fast_type
 
     def __set_name__(self, owner, name):
         "Initializes the attribute, determining its private and public names and registering dependency callbacks if necessary."
@@ -108,16 +112,22 @@ class TypedField:
             for dependency in self.depends_on:
                 owner._callbacks[dependency].append(self.on_dependency_update)
 
-    def __set__(self, obj, value):
-        "Sets the value of the attribute in an object, handling type coercion via the `cast_from` method if the direct assignment isn't possible. It raises `TypeError` if coercion fails."
-        if (self.type != NoneType) and not isa(value, self.type) and value is not None:
-            value = self.type.cast_from(value)
-        elif value is None and self.default_factory is not None:
-            value = self.default_factory(obj)
+    def _set_raw(self, obj, value):
         oldval = getattr(obj, self.private_name, None)
         setattr(obj, self.private_name, value)
-        for cb in obj._callbacks[self.public_name]:
-            cb(obj, self.public_name, oldval, value)
+        if not obj._suspend_dependency_updates:
+            for cb in obj._callbacks[self.public_name]:
+                cb(obj, self.public_name, oldval, value)
+
+    def __set__(self, obj, value):
+        "Sets the value of the attribute in an object, handling type coercion via the `cast_from` method if the direct assignment isn't possible. It raises `TypeError` if coercion fails."
+        if value is None and self.default_factory is not None:
+            value = self.default_factory(obj)
+        elif value is not None and self.type != NoneType:
+            if not (self.fast_type is not None and isinstance(value, self.fast_type)):
+                if not isa(value, self.type):
+                    value = self.type.cast_from(value)
+        self._set_raw(obj, value)
 
     def __get__(self, obj, objtype=None):
         "Retrieves the value of the attribute, initializing it with default_factory if it hasn't been set before."
@@ -134,16 +144,19 @@ class TypedField:
 
 class ComponentsField(TypedField):
     def __init__(self, depends_on=None):
-        get_pure_element_components = lambda obj: v.unpack_components(sorted(x for x in obj.database.elements if x != '/-'), obj.database)
+        get_pure_element_components = lambda obj: sorted(v.unpack_components(sorted(x for x in obj.database.elements if x != '/-'), obj.database))
         super().__init__(default_factory=get_pure_element_components, depends_on=depends_on)
 
     def __set__(self, obj, value):
-        comps = sorted(v.unpack_components(value, obj.database))
-        super().__set__(obj, comps)
+        if value is None:
+            comps = self.default_factory(obj)
+        else:
+            comps = sorted(v.unpack_components(value, obj.database))
+        self._set_raw(obj, comps)
 
     def __get__(self, obj, objtype=None):
         getobj = super().__get__(obj, objtype=objtype)
-        return sorted(v.unpack_components(getobj, obj.database))
+        return list(getobj)
 
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
@@ -152,15 +165,18 @@ class ComponentsField(TypedField):
 
 class ConstituentsField(TypedField):
     def __init__(self, depends_on=None):
-        super().__init__(default_factory=lambda obj: unpack_species(obj.database, sorted(x.name for x in obj.database.species if x.name != '/-')),
+        super().__init__(default_factory=lambda obj: sorted(unpack_species(obj.database, sorted(x.name for x in obj.database.species if x.name != '/-'))),
                          depends_on=depends_on)
     def __set__(self, obj, value):
-        constituents = sorted(unpack_species(obj.database, value))
-        super().__set__(obj, constituents)
+        if value is None:
+            constituents = self.default_factory(obj)
+        else:
+            constituents = sorted(unpack_species(obj.database, value))
+        self._set_raw(obj, constituents)
 
     def __get__(self, obj, objtype=None):
         getobj = super().__get__(obj, objtype=objtype)
-        return sorted(unpack_species(obj.database, getobj))
+        return list(getobj)
 
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
@@ -172,93 +188,169 @@ class PhasesField(TypedField):
         super().__init__(default_factory=lambda obj: filter_phases(obj.database, obj.components),
                          depends_on=depends_on)
     def __set__(self, obj, value):
-        phases = sorted(unpack_phases(value))
-        super().__set__(obj, phases)
+        if value is None:
+            phases = self.default_factory(obj)
+        else:
+            phases = sorted(PhaseName.cast_from(x) for x in unpack_phases(value))
+        self._set_raw(obj, phases)
 
     def __get__(self, obj, objtype=None):
         getobj = super().__get__(obj, objtype=objtype)
         return filter_phases(obj.database, obj.components, getobj)
 
+
+class _DictProxy:
+    __slots__ = ('_field', '_obj')
+
+    def __init__(self, field, obj):
+        self._field = field
+        self._obj = obj
+
+    def unwrap(self):
+        return TypedField.__get__(self._field, self._obj)
+
+    def __getattr__(self, name):
+        getobj = TypedField.__get__(self._field, self._obj)
+        if getobj is self:
+            raise ValueError('Proxy object points to itself')
+        return getattr(getobj, name)
+
+    def __getitem__(self, item):
+        return TypedField.__get__(self._field, self._obj).get(item)
+
+    def __iter__(self):
+        return TypedField.__get__(self._field, self._obj).__iter__()
+
+    def __setitem__(self, item, value):
+        # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
+        conds = copy(TypedField.__get__(self._field, self._obj))
+        conds[item] = value
+        self._field.__set__(self._obj, conds)
+
+    def update(self, new_conds):
+        # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
+        conds = copy(TypedField.__get__(self._field, self._obj))
+        conds.update(new_conds)
+        self._field.__set__(self._obj, conds)
+
+    def __delitem__(self, item):
+        # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
+        conds = copy(TypedField.__get__(self._field, self._obj))
+        del conds[item]
+        self._field.__set__(self._obj, conds)
+
+    def __len__(self):
+        return len(TypedField.__get__(self._field, self._obj))
+
+    def __str__(self):
+        return str(TypedField.__get__(self._field, self._obj))
+
+    def __repr__(self):
+        return repr(TypedField.__get__(self._field, self._obj))
+
+
 class DictField(TypedField):
     def get_proxy(self, obj):
-        class DictProxy:
-            @staticmethod
-            def unwrap():
-                return TypedField.__get__(self, obj)
-            def __getattr__(pxy, name):
-                getobj = TypedField.__get__(self, obj)
-                if getobj == pxy:
-                    raise ValueError('Proxy object points to itself')
-                return getattr(getobj, name)
-            def __getitem__(pxy, item):
-                return TypedField.__get__(self, obj).get(item)
-            def __iter__(pxy):
-                return TypedField.__get__(self, obj).__iter__()
-            def __setitem__(pxy, item, value):
-                # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
-                conds = copy(TypedField.__get__(self, obj))
-                conds[item] = value
-                self.__set__(obj, conds)
-            def update(pxy, new_conds):
-                # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
-                conds = copy(TypedField.__get__(self, obj))
-                conds.update(new_conds)
-                self.__set__(obj, conds)
-            def __delitem__(pxy, item):
-                # we are careful not to mutate the original, by making a copy; if we don't, it will break cache invalidation
-                conds = copy(TypedField.__get__(self, obj))
-                del conds[item]
-                self.__set__(obj, conds)
-            def __len__(pxy):
-                return len(TypedField.__get__(self, obj))
-            def __str__(pxy):
-                return str(TypedField.__get__(self, obj))
-            def __repr__(pxy):
-                return repr(TypedField.__get__(self, obj))
-        return DictProxy()
+        return _DictProxy(self, obj)
 
     def __get__(self, obj, objtype=None):
-        return self.get_proxy(obj)
+        return _DictProxy(self, obj)
 
 class ConditionsField(DictField):
     def __set__(self, obj, value):
         conds = Conditions(obj)
-        for k, v in value.items():
-            conds[k] = v
-        super().__set__(obj, conds)
+        if value is not None:
+            for k, val in value.items():
+                conds[k] = val
+        self._set_raw(obj, conds)
 
 class ModelsField(DictField):
     def __init__(self, depends_on=None):
-        super().__init__(default_factory=lambda obj: instantiate_models(obj.database, obj.components, obj.phases,
-                                                                        model=None, parameters=obj.parameters),
-                         depends_on=depends_on)
+        super().__init__(default_factory=self._build_default_models, depends_on=depends_on)
+
+    @staticmethod
+    def _build_default_models(obj):
+        return ModelsField._get_or_build_models(obj, None)
+
+    @staticmethod
+    def _get_or_build_models(obj, model_spec):
+        dbf = obj.database
+        comps = obj.components
+        phases = obj.phases
+        raw_params = obj.parameters.unwrap()
+        if raw_params is None:
+            raw_params = {}
+        if model_spec is None or isinstance(model_spec, type):
+            model_cls = Model if model_spec is None else model_spec
+            param_syms = tuple(extract_parameters(raw_params)[0]) if raw_params else ()
+            cache_key = (tuple(comps), tuple(phases), model_cls, param_syms)
+            cached = db_cache_get(dbf, 'models', cache_key)
+            if cached is not None:
+                obj._models_cache_key = cache_key
+                return cached
+            built = instantiate_models(dbf, comps, phases, model=model_cls, parameters=raw_params)
+            db_cache_put(dbf, 'models', cache_key, built)
+            obj._models_cache_key = cache_key
+            return built
+        obj._models_cache_key = None
+        return instantiate_models(dbf, comps, phases, model=model_spec, parameters=raw_params)
+
     def __set__(self, obj, value):
         # Unwrap proxy objects before being stored
         if hasattr(value, 'unwrap'):
             value = value.unwrap()
         try:
             # Expand specified Model type into a dict of instances
-            value = instantiate_models(obj.database, obj.components, obj.phases, model=value, parameters=obj.parameters)
-            super().__set__(obj, value)
+            value = self._get_or_build_models(obj, value)
+            self._set_raw(obj, value)
         except AttributeError:
-            super().__set__(obj, None)
+            obj._models_cache_key = None
+            self._set_raw(obj, None)
 
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
             return
-        self.__set__(obj, self.default_factory(obj))
+        self.__set__(obj, None)
 
 class PRFField(TypedField):
     def __init__(self, depends_on=None):
         def make_prf(obj):
             try:
-                prf = PhaseRecordFactory(obj.database, obj.components, obj.conditions,
-                                         obj.models.unwrap() if hasattr(obj.models, 'unwrap') else obj.models,
-                                         parameters=obj.parameters)
+                models_raw = obj.models.unwrap()
+                raw_params = obj.parameters.unwrap()
+                if raw_params is None:
+                    raw_params = {}
+                conds_raw = obj.conditions.unwrap()
+                comps = obj.components
+                models_cache_key = getattr(obj, '_models_cache_key', None)
+                if models_cache_key is not None and not raw_params and models_raw is not None:
+                    state_vars_key = tuple(sorted(
+                        get_state_variables(models=models_raw, conds=conds_raw), key=str
+                    ))
+                    # PhaseRecordFactory builds its PhaseRecords lazily, so it is not shared between threads
+                    prf_key = (models_cache_key, state_vars_key, threading.get_ident())
+                    cached_prf = db_cache_get(obj.database, 'prf', prf_key)
+                    if cached_prf is not None:
+                        obj._prf_cache_key = prf_key
+                        return cached_prf
+                    prf = PhaseRecordFactory(obj.database, comps, conds_raw,
+                                             models_raw, parameters=raw_params)
+                    db_cache_put(obj.database, 'prf', prf_key, prf)
+                    obj._prf_cache_key = prf_key
+                    return prf
+                obj._prf_cache_key = None
+                prf = PhaseRecordFactory(obj.database, comps, conds_raw,
+                                         models_raw, parameters=raw_params)
                 return prf
             except AttributeError:
+                obj._prf_cache_key = None
                 return None
-        super().__init__(default_factory=make_prf, depends_on=depends_on)
+        super().__init__(default_factory=make_prf, depends_on=depends_on, fast_type=PhaseRecordFactory)
+
+    def __set__(self, obj, value):
+        if value is not None:
+            obj._prf_cache_key = None
+        super().__set__(obj, value)
 
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
@@ -267,13 +359,13 @@ class PRFField(TypedField):
         if updated_attribute == 'conditions' and (old_val is not None) and \
             (list(old_val.keys()) == list(new_val.keys())):
             return
-        self.__set__(obj, self.default_factory(obj))
+        self._set_raw(obj, self.default_factory(obj))
 
 class SolverField(TypedField):
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
             return
-        self.__set__(obj, self.default_factory(obj))
+        self._set_raw(obj, self.default_factory(obj))
 
 class EquilibriumCalculationField(TypedField):
     def __get__(self, obj, objtype=None):
@@ -288,7 +380,7 @@ class EquilibriumCalculationField(TypedField):
     def on_dependency_update(self, obj, updated_attribute, old_val, new_val):
         if obj._suspend_dependency_updates:
             return
-        self.__set__(obj, None)
+        self._set_raw(obj, None)
 
 
 # Defined to allow type checking for Model or its subclasses
@@ -308,19 +400,19 @@ class Workspace:
     interactive use.
     """
     _callbacks = defaultdict(lambda: [])
-    database: Database = TypedField(lambda _: Database())
+    database: Database = TypedField(lambda _: Database(), fast_type=Database)
     components: ComponentList = ComponentsField(depends_on=['database'])
     constituents: ConstituentsList = ConstituentsField(depends_on=['database', 'components'])
     phases: PhaseList = PhasesField(depends_on=['database', 'components'])
     conditions: Conditions = ConditionsField(lambda wks: Conditions(wks), depends_on=['components', 'models'])
-    verbose: bool = TypedField(lambda _: False)
+    verbose: bool = TypedField(lambda _: False, fast_type=bool)
     models: Mapping[PhaseName, ModelType] = ModelsField(depends_on=['phases', 'parameters'])
-    parameters: SumType([NoneType, Dict]) = DictField(lambda _: OrderedDict())
+    parameters: SumType([NoneType, Dict]) = DictField(lambda _: OrderedDict(), fast_type=dict)
     phase_record_factory: Optional[PhaseRecordFactory] = PRFField(depends_on=['phases', 'conditions', 'models', 'parameters'])
-    calc_opts: SumType([NoneType, Dict]) = DictField(lambda _: OrderedDict())
-    solver: SolverBase = SolverField(lambda obj: Solver(verbose=obj.verbose), depends_on=['verbose'])
+    calc_opts: SumType([NoneType, Dict]) = DictField(lambda _: OrderedDict(), fast_type=dict)
+    solver: SolverBase = SolverField(lambda obj: Solver(verbose=obj.verbose), depends_on=['verbose'], fast_type=SolverBase)
     # eq is set by a callback in the EquilibriumCalculationField (TypedField)
-    eq: Optional[LightDataset] = EquilibriumCalculationField(depends_on=['phase_record_factory', 'conditions', 'calc_opts', 'solver'])
+    eq: Optional[LightDataset] = EquilibriumCalculationField(depends_on=['phase_record_factory', 'conditions', 'calc_opts', 'solver'], fast_type=LightDataset)
 
     def __init__(self, *args, **kwargs):
         self._suspend_dependency_updates = True
@@ -349,27 +441,56 @@ class Workspace:
 
     def recompute(self):
         # Assumes implementation units from this point
-        unitless_conds = OrderedDict(self.conditions.items(units='implementation_units'))
+        conds_raw = self.conditions.unwrap()
+        unitless_conds = OrderedDict(conds_raw.items(units='implementation_units'))
         str_conds = OrderedDict((str(key), value) for key, value in unitless_conds.items())
         local_conds = {key: value
                        for key, value in unitless_conds.items()
                        if getattr(key, 'phase_name', None) is not None}
-        state_variables = self.phase_record_factory.state_variables
-        self.phase_record_factory.update_parameters(self.parameters.unwrap())
+        prf = self.phase_record_factory
+        raw_params = self.parameters.unwrap()
+        if raw_params is None:
+            raw_params = {}
+        state_variables = prf.state_variables
+        prf.update_parameters(raw_params)
 
         # 'calculate' accepts conditions through its keyword arguments
-        grid_opts = self.calc_opts.copy()
+        calc_opts_raw = self.calc_opts.unwrap()
+        grid_opts = calc_opts_raw.copy() if calc_opts_raw is not None else {}
         statevar_strings = [str(x) for x in state_variables]
-        grid_opts.update({key: value for key, value in str_conds.items() if key in statevar_strings})
+        statevar_set = set(statevar_strings)
+        grid_opts.update({key: value for key, value in str_conds.items() if key in statevar_set})
 
         if 'pdens' not in grid_opts:
             grid_opts['pdens'] = 60
 
-        grid = calculate(self.database, self.components, self.phases, model=self.models.unwrap(), fake_points=True,
-                        phase_records=self.phase_record_factory, output='GM', parameters=self.parameters.unwrap(),
-                        to_xarray=False, conditions=local_conds, **grid_opts)
-        properties = starting_point(unitless_conds, state_variables, self.phase_record_factory, grid)
-        return _solve_eq_at_conditions(properties, self.phase_record_factory, grid,
+        grid = None
+        grid_cache_key = None
+        prf_cache_key = getattr(self, '_prf_cache_key', None)
+        if (prf_cache_key is not None and not raw_params and not local_conds
+                and 'points' not in grid_opts and 'sampler' not in grid_opts):
+            try:
+                sv_key = tuple(
+                    (k, np.asarray(grid_opts[k], dtype=np.float64).tobytes(), np.asarray(grid_opts[k]).shape)
+                    for k in statevar_strings if k in grid_opts
+                )
+                extra_opts = tuple(sorted(
+                    (k, val) for k, val in grid_opts.items() if k not in statevar_set
+                ))
+                hash(extra_opts)
+                grid_cache_key = (prf_cache_key, sv_key, extra_opts)
+                grid = db_cache_get(self.database, 'grid', grid_cache_key)
+            except TypeError:
+                grid_cache_key = None
+
+        if grid is None:
+            grid = calculate(self.database, self.components, self.phases, model=self.models.unwrap(), fake_points=True,
+                            phase_records=prf, output='GM', parameters=raw_params,
+                            to_xarray=False, conditions=local_conds, **grid_opts)
+            if grid_cache_key is not None:
+                db_cache_put(self.database, 'grid', grid_cache_key, grid)
+        properties = starting_point(unitless_conds, state_variables, prf, grid)
+        return _solve_eq_at_conditions(properties, prf, grid,
                                        list(unitless_conds.keys()), state_variables,
                                        self.verbose, solver=self.solver)
 

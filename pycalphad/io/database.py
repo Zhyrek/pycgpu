@@ -423,7 +423,9 @@ class Database(object): #pylint: disable=R0902
         species_dict = {s.name: s for s in self.species}
         new_parameter = {
             'phase_name': phase_name,
-            'constituent_array': tuple(tuple(species_dict.get(s.upper(), Species(s)) for s in xs) for xs in constituent_array),  # must be hashable type
+            # must be hashable type; Species(s) is only built for names not in the Database
+            'constituent_array': tuple(tuple(species_dict[su] if (su := s.upper()) in species_dict else Species(s)
+                                             for s in xs) for xs in constituent_array),
             'parameter_type': param_type,
             'parameter_order': param_order,
             'parameter': param,

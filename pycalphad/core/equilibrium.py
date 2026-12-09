@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from pycalphad.core.workspace import Workspace
 from pycalphad.core.light_dataset import LightDataset
+from pycalphad.core.workspace_properties import compute_flat
 import numpy as np
 from pycalphad.property_framework import as_property
 
@@ -70,10 +71,21 @@ def equilibrium(dbf, comps, phases, conditions, output=None, model=None,
     properties = wks.eq
     conds_keys = [str(k) for k in properties.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
     output = sorted(set(output) - {'GM', 'MU'})
+    flat = None
     for out in output:
         cprop = as_property(out)
         out = str(cprop)
         result_array = np.zeros(properties.GM.shape) # Will not work for non-scalar properties
+        if properties.GM.size > 0:
+            # Common properties are computed for all points at once (bit-for-bit equal to the loop below)
+            if flat is None:
+                flat = wks._flat_equilibrium()
+            flat_values = compute_flat(flat, cprop)
+            if flat_values is not None:
+                result_array[...] = flat_values.reshape(properties.GM.shape)
+                result = LightDataset({out: (conds_keys, result_array)}, coords=properties.coords)
+                properties.merge(result, inplace=True, compat='equals')
+                continue
         for index, composition_sets in wks.enumerate_composition_sets():
             cur_conds = OrderedDict(zip(conds_keys,
                                         [np.asarray(properties.coords[b][a], dtype=np.float64)

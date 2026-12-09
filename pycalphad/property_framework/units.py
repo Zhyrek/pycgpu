@@ -1,5 +1,6 @@
 import sys
 import threading
+from functools import lru_cache
 import numpy as np
 import numpy.typing as npt
 from typing import TYPE_CHECKING, Sequence
@@ -96,6 +97,13 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(list(globals().keys()) + list(_LAZY_NAMES))
+
+
+@lru_cache(maxsize=512)
+def _divide_unit_strings(num_units: str, den_units: str) -> str:
+    "str(Unit(num_units) / Unit(den_units)), memoized (parsing units with pint is slow)"
+    reg = get_ureg()
+    return str(reg.Unit(num_units) / reg.Unit(den_units))
 
 
 def as_quantity(prop: "ComputableProperty", qt: npt.ArrayLike):

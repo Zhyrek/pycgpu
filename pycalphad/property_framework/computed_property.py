@@ -263,7 +263,7 @@ class JanssonDerivative:
 
     @property
     def implementation_units(self):
-        return str(units.ureg.Unit(self.numerator.implementation_units) / units.ureg.Unit(self.denominator.implementation_units))
+        return units._divide_unit_strings(str(self.numerator.implementation_units), str(self.denominator.implementation_units))
 
     _display_units = None
     @property
@@ -271,7 +271,7 @@ class JanssonDerivative:
         if self._display_units is not None:
             return self._display_units
         else:
-            return str(units.ureg.Unit(self.numerator.display_units) / units.ureg.Unit(self.denominator.display_units))
+            return units._divide_unit_strings(str(self.numerator.display_units), str(self.denominator.display_units))
 
     @display_units.setter
     def display_units(self, val):

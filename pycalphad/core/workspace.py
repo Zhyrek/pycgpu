@@ -1,7 +1,7 @@
 import warnings
 from collections import OrderedDict, Counter, defaultdict
 from copy import copy
-from pycalphad.property_framework.computed_property import JanssonDerivative
+from pycalphad.property_framework.computed_property import JanssonDerivative, ModelComputedProperty
 import pycalphad.variables as v
 from pycalphad.core.utils import unpack_species, unpack_condition, unpack_phases, filter_phases, instantiate_models, \
     extract_parameters, get_state_variables
@@ -22,7 +22,8 @@ from pycalphad.io.database import Database
 from pycalphad.variables import Species, StateVariable
 from pycalphad.core.conditions import Conditions, ConditionError
 from pycalphad.property_framework import ComputableProperty, as_property
-from pycalphad.property_framework.units import as_quantity, is_quantity, get_Q, to_display_units
+from pycalphad.property_framework.units import as_quantity, is_quantity, get_Q, get_ureg, to_display_units
+from pycalphad.core.workspace_properties import FlatEquilibrium, compute_flat
 from runtype import isa
 from runtype.pytypes import Dict, List, Sequence, SumType, Mapping, NoneType
 from typing import TypeVar
@@ -383,6 +384,41 @@ class EquilibriumCalculationField(TypedField):
         self._set_raw(obj, None)
 
 
+def _identity(values):
+    return values
+
+
+def _needs_unit_conversion(prop):
+    "The test to_display_units makes, without loading pint for a JanssonDerivative in default units"
+    if type(prop) is JanssonDerivative and prop._display_units is None:
+        # Its display and implementation units are str(Unit(numerator units) / Unit(denominator units))
+        # of the respective units, so they are equal when the numerator's and denominator's are.
+        num, den = prop.numerator, prop.denominator
+        if getattr(num, 'implementation_units', '') == getattr(num, 'display_units', '') and \
+                getattr(den, 'implementation_units', '') == getattr(den, 'display_units', ''):
+            return False
+    return getattr(prop, 'implementation_units', '') != getattr(prop, 'display_units', '')
+
+
+def _vectorized_display_units(prop):
+    """Converter from implementation to display units for whole arrays of prop values,
+    or None when the conversion depends on each point's phases (e.g. per-mole to per-mass)."""
+    if not _needs_unit_conversion(prop):
+        return _identity
+    implementation_units = getattr(prop, 'implementation_units', '')
+    display_units = getattr(prop, 'display_units', '')
+    ureg = get_ureg()
+    try:
+        impl_unit = ureg.Unit(implementation_units)
+        disp_unit = ureg.Unit(display_units)
+        if impl_unit.dimensionality != disp_unit.dimensionality:
+            return None
+    except Exception:
+        return None
+    Q = get_Q()
+    return lambda values: Q(values, impl_unit).to(disp_unit).magnitude
+
+
 # Defined to allow type checking for Model or its subclasses
 ModelType = TypeVar('ModelType', bound=Model)
 
@@ -495,22 +531,24 @@ class Workspace:
                                        self.verbose, solver=self.solver)
 
     def _detect_phase_multiplicity(self):
-        multiplicity = {k: 0 for k in sorted(self.phase_record_factory.keys())}
-        prop_GM_values = self.eq.GM
-        prop_Phase_values = self.eq.Phase
-        for index in np.ndindex(prop_GM_values.shape):
-            cur_multiplicity = Counter()
-            for phase_name in prop_Phase_values[index]:
-                if phase_name == '' or phase_name == '_FAKE_':
-                    continue
-                cur_multiplicity[phase_name] += 1
-            for key, value in cur_multiplicity.items():
-                multiplicity[key] = max(multiplicity[key], value)
+        eq = self.eq
+        cached = getattr(eq, '_multiplicity_cache', None)
+        if cached is not None:
+            return cached
+        prf_keys = sorted(self.phase_record_factory.keys())
+        prop_Phase_values = eq.Phase
+        n_vert = prop_Phase_values.shape[-1]
+        phase_2d = prop_Phase_values.reshape(-1, n_vert)
+        if phase_2d.size == 0:
+            multiplicity = {k: 0 for k in prf_keys}
+        else:
+            multiplicity = {k: int(np.count_nonzero(phase_2d == k, axis=1).max()) for k in prf_keys}
+        eq._multiplicity_cache = multiplicity
         return multiplicity
 
-    def _expand_property_arguments(self, args: Sequence[ComputableProperty]):
+    def _expand_property_arguments(self, args: Sequence[ComputableProperty], _multiplicity=None):
         "Mutates args"
-        multiplicity = self._detect_phase_multiplicity()
+        multiplicity = _multiplicity if _multiplicity is not None else self._detect_phase_multiplicity()
         indices_to_delete = []
         i = 0
         while i < len(args):
@@ -538,9 +576,9 @@ class Workspace:
                 args.extend(additional_args)
             elif isinstance(args[i], JanssonDerivative):
                 numerator_args = [args[i].numerator]
-                self._expand_property_arguments(numerator_args)
+                self._expand_property_arguments(numerator_args, _multiplicity=multiplicity)
                 denominator_args = [args[i].denominator]
-                self._expand_property_arguments(denominator_args)
+                self._expand_property_arguments(denominator_args, _multiplicity=multiplicity)
                 if (len(numerator_args) > 1) or (len(denominator_args) > 1):
                     for n_arg in numerator_args:
                         for d_arg in denominator_args:
@@ -571,30 +609,41 @@ class Workspace:
         return _ndim
 
     def enumerate_composition_sets(self):
-        if self.eq is None:
+        eq = self.eq
+        if eq is None:
             return
-        prop_GM_values = self.eq.GM
-        prop_Y_values = self.eq.Y
-        prop_NP_values = self.eq.NP
-        prop_Phase_values = self.eq.Phase
-        conds_keys = [str(k) for k in self.eq.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
-        state_variables = list(self.phase_record_factory.values())[0].state_variables
+        prop_GM_values = eq.GM
+        prop_Y_values = eq.Y
+        prop_NP_values = eq.NP
+        prop_Phase_values = eq.Phase
+        prf = self.phase_record_factory
+        conds_keys = [str(k) for k in eq.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
+        coord_arrays = [np.asarray(eq.coords[b], dtype=np.float64) for b in conds_keys]
+        state_variables = prf.state_variables
         str_state_variables = [str(k) for k in state_variables]
+        sv_coord_pos = [conds_keys.index(k) if k in conds_keys else -1 for k in str_state_variables]
+        sv_free_arrays = [None if pos >= 0 else eq.data_vars[k][1] for pos, k in zip(sv_coord_pos, str_state_variables)]
+        n_sv = len(str_state_variables)
 
         for index in np.ndindex(prop_GM_values.shape):
-            cur_conds = OrderedDict(zip(conds_keys,
-                                        [np.asarray(self.eq.coords[b][a], dtype=np.float64)
-                                        for a, b in zip(index, conds_keys)]))
-            state_variable_values = [cur_conds[key] for key in str_state_variables]
-            state_variable_values = np.array(state_variable_values)
+            state_variable_values = np.empty(n_sv, dtype=np.float64)
+            for sv_i in range(n_sv):
+                pos = sv_coord_pos[sv_i]
+                if pos >= 0:
+                    state_variable_values[sv_i] = coord_arrays[pos][index[pos]]
+                else:
+                    state_variable_values[sv_i] = sv_free_arrays[sv_i][index]
             composition_sets = []
-            for phase_idx, phase_name in enumerate(prop_Phase_values[index]):
+            phases_at_idx = prop_Phase_values[index]
+            y_at_idx = prop_Y_values[index]
+            np_at_idx = prop_NP_values[index]
+            for phase_idx, phase_name in enumerate(phases_at_idx):
                 if phase_name == '' or phase_name == '_FAKE_':
                     continue
                 # phase_name can be a numpy.str_, which is different from the builtin str
-                phase_record = self.phase_record_factory[str(phase_name)]
-                sfx = prop_Y_values[index + np.index_exp[phase_idx, :phase_record.phase_dof]]
-                phase_amt = prop_NP_values[index + np.index_exp[phase_idx]]
+                phase_record = prf[str(phase_name)]
+                sfx = y_at_idx[phase_idx, :phase_record.phase_dof]
+                phase_amt = np_at_idx[phase_idx]
                 compset = CompositionSet(phase_record)
                 compset.update(sfx, phase_amt, state_variable_values)
                 composition_sets.append(compset)
@@ -616,33 +665,103 @@ class Workspace:
                 conds_keys[cond_idx] = k
         return [c for c in conds_keys if c is not None]
 
+    def _statevar_values_flat(self):
+        "(points, num_statevars) array of the state variable values enumerate_composition_sets uses"
+        eq = self.eq
+        conds_keys = [str(k) for k in eq.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
+        grid_shape = eq.GM.shape
+        size = eq.GM.size
+        str_state_variables = [str(k) for k in self.phase_record_factory.state_variables]
+        out = np.empty((size, len(str_state_variables)), dtype=np.float64)
+        for sv_idx, sv in enumerate(str_state_variables):
+            if sv in conds_keys:
+                axis = conds_keys.index(sv)
+                vals = np.asarray(eq.coords[sv], dtype=np.float64)
+                bshape = [1] * len(grid_shape)
+                bshape[axis] = vals.shape[0]
+                out[:, sv_idx] = np.broadcast_to(vals.reshape(bshape), grid_shape).reshape(size)
+            else:
+                out[:, sv_idx] = np.asarray(eq.data_vars[sv][1], dtype=np.float64).reshape(size)
+        return out
+
+    def _flat_equilibrium(self):
+        return FlatEquilibrium(self.eq, self.phase_record_factory, self._statevar_values_flat())
+
+    def _compute_properties_flat(self, args, apply_display_units=True):
+        """Values of each (expanded) property at every condition point, as arrays of shape (points,) + prop.shape.
+
+        Common property types are computed for all points at once (bit-for-bit equal to the
+        per-point path); the rest go through CompositionSets point by point.
+        """
+        eq = self.eq
+        arr_size = eq.GM.size
+        if arr_size == 0:
+            return {}
+        # Properties can compare equal while having different display units (v.T['degC'] == v.T['degF']).
+        # The per-point path stores them under the first one's key and the last one's values; do the same.
+        last_of_equal = {}
+        for arg in args:
+            last_of_equal[arg] = arg
+        results = {}
+        slow_args = {}
+        flat = None
+        for key, arg in last_of_equal.items():
+            convert = _vectorized_display_units(arg) if apply_display_units else _identity
+            if convert is None:
+                slow_args[key] = arg
+                continue
+            if flat is None:
+                flat = self._flat_equilibrium()
+            res = compute_flat(flat, arg)
+            if res is None:
+                slow_args[key] = arg
+                continue
+            results[key] = np.asarray(convert(res), dtype=np.float64).reshape((arr_size,) + arg.shape)
+
+        if slow_args:
+            prop_MU_values = eq.MU
+            str_conds_keys = [str(k) for k in eq.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
+            conds_keys = [None] * len(str_conds_keys)
+            for k in self.conditions.keys():
+                cond_idx = str_conds_keys.index(str(k))
+                conds_keys[cond_idx] = k
+            convert_args = {}
+            for key, arg in slow_args.items():
+                results[key] = np.zeros((arr_size,) + arg.shape)
+                convert_args[key] = apply_display_units and _needs_unit_conversion(arg)
+            local_index = 0
+            for index, composition_sets in self.enumerate_composition_sets():
+                cur_conds = OrderedDict(zip(conds_keys,
+                                            [np.asarray(eq.coords[b][a], dtype=np.float64)
+                                            for a, b in zip(index, str_conds_keys)]))
+                chemical_potentials = prop_MU_values[index]
+                deltas_by_denominator = {}
+                for key, arg in slow_args.items():
+                    if type(arg) is JanssonDerivative and len(composition_sets) > 0:
+                        # Same steps as JanssonDerivative.compute_property, sharing the
+                        # (deterministic) deltas between derivatives with the same denominator
+                        deltas = deltas_by_denominator.get(arg.denominator)
+                        if deltas is None:
+                            spec = Solver().get_system_spec(composition_sets, cur_conds)
+                            state = spec.get_new_state(composition_sets)
+                            state.chemical_potentials[:] = chemical_potentials
+                            state.recompute(spec)
+                            deltas = arg.denominator.jansson_deltas(spec, state)
+                            deltas_by_denominator[arg.denominator] = deltas
+                        values = arg.numerator.jansson_derivative(composition_sets, cur_conds, chemical_potentials, deltas)
+                    else:
+                        values = arg.compute_property(composition_sets, cur_conds, chemical_potentials)
+                    if convert_args[key]:
+                        values = to_display_units(values, composition_sets, arg)
+                    results[key][local_index, ...] = values
+                local_index += 1
+
+        return {arg: results[arg] for arg in args}
+
     def get_dict(self, *args: Tuple[ComputableProperty]):
         args = list(map(as_property, args))
         self._expand_property_arguments(args)
-
-        arr_size = self.eq.GM.size
-        results = dict()
-
-        prop_MU_values = self.eq.MU
-        str_conds_keys = [str(k) for k in self.eq.coords.keys() if k not in ('vertex', 'component', 'internal_dof')]
-        conds_keys = [None] * len(str_conds_keys)
-        for k in self.conditions.keys():
-            cond_idx = str_conds_keys.index(str(k))
-            conds_keys[cond_idx] = k
-        local_index = 0
-
-        for index, composition_sets in self.enumerate_composition_sets():
-            cur_conds = OrderedDict(zip(conds_keys,
-                                        [np.asarray(self.eq.coords[b][a], dtype=np.float64)
-                                        for a, b in zip(index, str_conds_keys)]))
-            chemical_potentials = prop_MU_values[index]
-
-            for arg in args:
-                if results.get(arg, None) is None:
-                    results[arg] = np.zeros((arr_size,) + arg.shape)
-                values = arg.compute_property(composition_sets, cur_conds, chemical_potentials)
-                results[arg][local_index, ...] = to_display_units(values, composition_sets, arg)
-            local_index += 1
+        results = self._compute_properties_flat(args, apply_display_units=True)
 
         # roll the dimensions of the property arrays back up
         conds_shape = tuple(len(self.eq.coords[str(b)]) for b in self.condition_axis_order)

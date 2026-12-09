@@ -1,6 +1,8 @@
 from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+import os
 import threading
 
 import numpy as np
@@ -10,6 +12,7 @@ from pycalphad.core.calculate import _sample_phase_constitution
 from pycalphad.core.composition_set import CompositionSet
 from pycalphad.core.minimizer import SystemSpecification, advance_state
 from pycalphad.core.utils import filter_phases, point_sample, unpack_species
+from pycalphad.mapping._grid_eval import eval_rows, gm_function
 from pycalphad.model import Model
 from pycalphad.property_framework.metaproperties import DormantPhase
 
@@ -19,6 +22,49 @@ _GRID_ATTR = "_mapping_global_min_grids"
 _SESSIONS_ATTR = "_mapping_global_min_sessions"
 _MAX_GM_CACHE_BYTES = 64 * 1024 * 1024
 _ZERO_EQ_SOLN = np.zeros(1, dtype=np.float64)
+
+# Grid GM evaluation is split over worker threads (the compiled functions run without
+# the GIL). PYCALPHAD_MAPPING_THREADS sets the number of threads; 1 disables threading.
+_DEFAULT_MAX_THREADS = 8
+_MIN_ROWS_PER_TASK = 2048
+_POOL = None
+_POOL_KEY = None
+_POOL_LOCK = threading.Lock()
+
+
+def _num_threads():
+    env = os.environ.get("PYCALPHAD_MAPPING_THREADS")
+    if env is not None:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            return 1
+    try:
+        n_cpu = len(os.sched_getaffinity(0))  # respects CPU affinity where available (Linux)
+    except AttributeError:
+        n_cpu = os.cpu_count() or 1
+    return max(1, min(_DEFAULT_MAX_THREADS, n_cpu))
+
+
+def _get_pool(n_threads):
+    """Module-level pool, recreated after a fork (a forked child has no worker threads)."""
+    global _POOL, _POOL_KEY
+    with _POOL_LOCK:
+        key = (os.getpid(), n_threads)
+        if _POOL is None or _POOL_KEY != key:
+            if _POOL is not None and _POOL_KEY[0] == key[0]:
+                _POOL.shutdown(wait=False)
+            _POOL = ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="pycalphad-mapping")
+            _POOL_KEY = key
+        return _POOL
+
+
+def _is_reentrant(fast_function):
+    # LLVM-compiled SymEngine functions are pure machine code (intermediates on the
+    # stack), so concurrent calls are safe. The 'lambda' backend keeps CSE
+    # intermediates in the visitor object and is not.
+    return type(fast_function._objref).__name__ == "LLVMDouble"
+
 
 class _PhaseGridEntry:
     __slots__ = ("phase_name", "pr", "start", "end", "n_pts", "pts", "dof", "x_depends_on_sv")
@@ -115,6 +161,7 @@ class _GlobalMinGrid:
         self._max_cache_entries = max(1, min(1024, _MAX_GM_CACHE_BYTES // bytes_per_entry))
 
         self._dormant_specs = {}
+        self._gm_funcs = None
 
     def _dormant_spec(self, system_amount: float):
         """SystemSpecification equal to the one DormantPhase builds through Solver.get_system_spec
@@ -203,6 +250,37 @@ class _GlobalMinGrid:
 
     def _eval_gm_locked(self, gm):
         """gm[entry rows] = GM of every grid point (state variables already set in entry.dof)."""
+        n_threads = _num_threads()
+        if n_threads > 1 and self.n_total >= 2 * _MIN_ROWS_PER_TASK:
+            if self._gm_funcs is None:
+                funcs = []
+                for entry in self.entries:
+                    f = gm_function(entry.pr)
+                    funcs.append(f if (f is not None and _is_reentrant(f)) else None)
+                self._gm_funcs = funcs
+            # Row ranges of about equal size, a few per thread, never crossing phases
+            rows_per_task = max(_MIN_ROWS_PER_TASK, -(-self.n_total // (3 * n_threads)))
+            tasks = []
+            for entry, func in zip(self.entries, self._gm_funcs):
+                out = gm[entry.start:entry.end]
+                if func is None:
+                    entry.pr.prop_2d(out, entry.dof, b"GM")
+                    continue
+                for a in range(0, entry.n_pts, rows_per_task):
+                    tasks.append((func, out, entry.dof, a, min(a + rows_per_task, entry.n_pts)))
+            if len(tasks) > 1:
+                pool = _get_pool(n_threads)
+                futs = [pool.submit(eval_rows, *t) for t in tasks[1:]]
+                try:
+                    eval_rows(*tasks[0])  # the calling thread takes a share too
+                finally:
+                    # never return (and release the lock on the dof buffers) with work in flight
+                    wait(futs)
+                for fut in futs:
+                    fut.result()
+            elif tasks:
+                eval_rows(*tasks[0])
+            return
         for entry in self.entries:
             entry.pr.prop_2d(gm[entry.start:entry.end], entry.dof, b"GM")
 

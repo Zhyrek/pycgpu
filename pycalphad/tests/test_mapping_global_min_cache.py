@@ -240,6 +240,8 @@ def test_global_min_grid_released_after_mapping(load_database):
     gc.collect()
     # No grid (with its GM cache) outlives the mapping, even while the strategy is kept
     assert all(r() is None for r in seen)
+    # and no worker threads are left running
+    assert gmc._POOL is None
 
 
 @select_database("alcocrni.tdb")

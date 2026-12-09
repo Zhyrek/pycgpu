@@ -31,6 +31,7 @@ _MIN_THREADED_ROWS = 4096
 _POOL = None
 _POOL_KEY = None
 _POOL_LOCK = threading.Lock()
+_ACTIVE_SESSIONS = 0  # mapping sessions running in this process (guarded by _POOL_LOCK)
 
 
 def _num_threads():
@@ -48,15 +49,15 @@ def _num_threads():
 
 
 def _get_pool(n_threads):
-    """Module-level pool, recreated after a fork (a forked child has no worker threads)."""
+    """Module-level pool with at least n_threads workers, recreated after a fork (a
+    forked child has no worker threads). A pool is never shut down here, since another
+    thread may be using it; a replaced one just goes idle."""
     global _POOL, _POOL_KEY
     with _POOL_LOCK:
-        key = (os.getpid(), n_threads)
-        if _POOL is None or _POOL_KEY != key:
-            if _POOL is not None and _POOL_KEY[0] == key[0]:
-                _POOL.shutdown(wait=False)
+        pid = os.getpid()
+        if _POOL is None or _POOL_KEY[0] != pid or _POOL_KEY[1] < n_threads:
             _POOL = ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="pycalphad-mapping")
-            _POOL_KEY = key
+            _POOL_KEY = (pid, n_threads)
         return _POOL
 
 
@@ -76,7 +77,12 @@ def _run_tasks(tasks, n_threads):
             eval_rows(*tasks[i])
 
     pool = _get_pool(n_threads)
-    futs = [pool.submit(work) for _ in range(min(n_threads, len(tasks)) - 1)]
+    futs = []
+    for _ in range(min(n_threads, len(tasks)) - 1):
+        try:
+            futs.append(pool.submit(work))
+        except RuntimeError:  # the pool was shut down meanwhile: the calling thread does the rest
+            break
     try:
         work()
     finally:
@@ -403,7 +409,11 @@ def get_global_min_grid(system_info: dict, pdens: int):
 def mapping_session(system_info: dict):
     """Keep the grids of system_info's PhaseRecordFactory while mapping runs (sessions nest,
     e.g. the step maps that find starting points share the factory) and release them, with
-    their GM caches, when the outermost session ends."""
+    their GM caches, when the outermost session ends. The worker threads are shut down when
+    no session is running in the process."""
+    global _ACTIVE_SESSIONS, _POOL, _POOL_KEY
+    with _POOL_LOCK:
+        _ACTIVE_SESSIONS += 1
     phase_records = system_info.get("phase_records") if system_info is not None else None
     if phase_records is not None:
         with _CACHE_LOCK:
@@ -423,3 +433,11 @@ def mapping_session(system_info: dict):
                     if grids is not None:
                         grids.clear()
             system_info.pop("_global_min_grid_cache", None)
+        # No idle worker threads are left behind once no mapping is running
+        pool = None
+        with _POOL_LOCK:
+            _ACTIVE_SESSIONS -= 1
+            if _ACTIVE_SESSIONS == 0 and _POOL is not None:
+                pool, _POOL, _POOL_KEY = _POOL, None, None
+        if pool is not None:
+            pool.shutdown(wait=False)

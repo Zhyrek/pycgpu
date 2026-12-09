@@ -6,6 +6,7 @@ import pycalphad.variables as v
 from pycalphad.core.utils import unpack_species, unpack_condition, unpack_phases, filter_phases, instantiate_models, \
     extract_parameters, get_state_variables
 from pycalphad.core.cache import db_cache_get, db_cache_put
+import pycalphad.core.cache as _db_cache
 import threading
 from pycalphad import calculate
 from pycalphad.core.starting_point import starting_point
@@ -281,20 +282,25 @@ class ModelsField(DictField):
         raw_params = obj.parameters.unwrap()
         if raw_params is None:
             raw_params = {}
-        if model_spec is None or isinstance(model_spec, type):
+        if (model_spec is None or isinstance(model_spec, type)) and _db_cache.DATABASE_CACHE_ENABLED:
+            # The per-Database cache keeps template Models, which are never handed out:
+            # each Workspace gets private copies (sharing the immutable expressions), so
+            # editing a Workspace's Model in place affects that Workspace only.
             model_cls = Model if model_spec is None else model_spec
             param_syms = tuple(extract_parameters(raw_params)[0]) if raw_params else ()
             cache_key = (tuple(comps), tuple(phases), model_cls, param_syms)
-            cached = db_cache_get(dbf, 'models', cache_key)
-            if cached is not None:
-                obj._models_cache_key = cache_key
-                return cached
-            built = instantiate_models(dbf, comps, phases, model=model_cls, parameters=raw_params)
-            db_cache_put(dbf, 'models', cache_key, built)
+            templates = db_cache_get(dbf, 'models', cache_key)
+            if templates is None:
+                templates = instantiate_models(dbf, comps, phases, model=model_cls, parameters=raw_params)
+                db_cache_put(dbf, 'models', cache_key, templates)
             obj._models_cache_key = cache_key
-            return built
-        obj._models_cache_key = None
-        return instantiate_models(dbf, comps, phases, model=model_spec, parameters=raw_params)
+            models = {name: mod._private_copy() if isinstance(mod, Model) else mod
+                      for name, mod in templates.items()}
+        else:
+            obj._models_cache_key = None
+            models = instantiate_models(dbf, comps, phases, model=model_spec, parameters=raw_params)
+        obj._watch_models(models)
+        return models
 
     def __set__(self, obj, value):
         # Unwrap proxy objects before being stored
@@ -324,7 +330,12 @@ class PRFField(TypedField):
                 conds_raw = obj.conditions.unwrap()
                 comps = obj.components
                 models_cache_key = getattr(obj, '_models_cache_key', None)
-                if models_cache_key is not None and not raw_params and models_raw is not None:
+                # A shared PhaseRecordFactory is only valid while this Workspace's Models are
+                # unedited copies of the cached templates (an edit clears _models_cache_key),
+                # and it is built from the templates, which nobody edits, because it compiles lazily.
+                templates = db_cache_get(obj.database, 'models', models_cache_key) \
+                    if (models_cache_key is not None and not raw_params and models_raw is not None) else None
+                if templates is not None and templates.keys() == models_raw.keys():
                     state_vars_key = tuple(sorted(
                         get_state_variables(models=models_raw, conds=conds_raw), key=str
                     ))
@@ -335,7 +346,7 @@ class PRFField(TypedField):
                         obj._prf_cache_key = prf_key
                         return cached_prf
                     prf = PhaseRecordFactory(obj.database, comps, conds_raw,
-                                             models_raw, parameters=raw_params)
+                                             templates, parameters=raw_params)
                     db_cache_put(obj.database, 'prf', prf_key, prf)
                     obj._prf_cache_key = prf_key
                     return prf
@@ -474,6 +485,29 @@ class Workspace:
                 raise ValueError(f'{kwarg_name} is not a Workspace attribute')
             setattr(self, kwarg_name, kwarg_val)
         self._suspend_dependency_updates = False
+
+    def _watch_models(self, models):
+        "Listen to edits of these Models (see Model._mark_edited)."
+        if not models:
+            return
+        for mod in models.values():
+            if isinstance(mod, Model):
+                mod._add_edit_listener(self._on_model_edited)
+
+    def _on_model_edited(self, model):
+        """
+        One of this Workspace's Models was edited in place: rebuild the PhaseRecordFactory
+        from the current Models, which also discards the starting grid and the results.
+        Shared (cached) objects are no longer used, since they describe the unedited Models.
+        """
+        models = self.__dict__.get('_models')
+        if not models or not any(mod is model for mod in models.values()):
+            return
+        self._models_cache_key = None
+        self._prf_cache_key = None
+        if '_phase_record_factory' in self.__dict__:
+            field = Workspace.__dict__['phase_record_factory']
+            field._set_raw(self, field.default_factory(self))
 
     def recompute(self):
         # Assumes implementation units from this point
@@ -779,7 +813,10 @@ class Workspace:
             return result[0]
 
     def copy(self):
-        return copy(self)
+        new = copy(self)
+        # The copy shares the Model objects; an edit to one must reach both Workspaces
+        new._watch_models(new.__dict__.get('_models'))
+        return new
 
 
 def __getattr__(name):

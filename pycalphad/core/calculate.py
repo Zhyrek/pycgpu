@@ -60,6 +60,12 @@ def _get_local_constraint_equations(model, phase_local_conditions):
         phase_local_constraints.append(cons.expand())
     return phase_local_constraints
 
+def _sharing_key(mod):
+    "The Model to key _sample_phase_constitution's cache on (an unedited private copy shares its template's)."
+    sharing_key = getattr(mod, '_sharing_key', None)
+    return sharing_key() if sharing_key is not None else mod
+
+
 @lru_cache(maxsize=1024)
 def _sample_phase_constitution(model, sampler, fixed_grid, pdens, phase_local_conditions):
     """
@@ -528,14 +534,14 @@ def calculate(dbf, comps, phases, mode=None, output='GM', fake_points=False, bro
                 # Filter down to PLCs that are for this phase
                 cur_phase_local_conditions = {k: v for k, v in cur_phase_local_conditions.items()
                                               if k.phase_name == phase_name}
-                cur_points = _sample_phase_constitution(mod, sampler_dict[phase_name] or point_sample,
+                cur_points = _sample_phase_constitution(_sharing_key(mod), sampler_dict[phase_name] or point_sample,
                                                         fixedgrid_dict[phase_name], pdens_dict[phase_name],
                                                         cur_phase_local_conditions)
                 # Collect all points arrays for all PLCs
                 collected_points_arrays.append(cur_points)
             if len(collected_points_arrays) == 0:
                 # No phase-local conditions, can use standard approach
-                points = _sample_phase_constitution(mod, sampler_dict[phase_name] or point_sample,
+                points = _sample_phase_constitution(_sharing_key(mod), sampler_dict[phase_name] or point_sample,
                                                     fixedgrid_dict[phase_name], pdens_dict[phase_name],
                                                     {})
             else:

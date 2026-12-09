@@ -6,6 +6,7 @@ import copy
 import itertools
 import re
 import warnings
+import weakref
 from symengine import exp, log, Abs, Add, And, Float, Mul, Piecewise, Pow, S, sin, StrictGreaterThan, Symbol, zoo, oo
 from tinydb import where
 import pycalphad.variables as v
@@ -177,6 +178,77 @@ class classproperty(object):
     def __get__(self, obj, owner):
         return self.f(owner)
 
+
+class _TrackedModelDict(OrderedDict):
+    """
+    The contributions dict of a Model (``Model.models``).
+
+    It behaves as an OrderedDict and reports every in-place change to its Model, so that
+    objects built from the Model (a Workspace's PhaseRecordFactory, starting grid and
+    results) are rebuilt after ``mod.models['name'] = expr`` and similar edits.
+    """
+    def __init__(self, items=(), owner=None):
+        self._owner = weakref.ref(owner) if owner is not None else None
+        super().__init__(items)
+
+    def _changed(self):
+        owner = self._owner() if self._owner is not None else None
+        if owner is not None:
+            owner._mark_edited()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._changed()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._changed()
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._changed()
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def pop(self, *args):
+        result = super().pop(*args)
+        self._changed()
+        return result
+
+    def popitem(self, last=True):
+        result = super().popitem(last=last)
+        self._changed()
+        return result
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def clear(self):
+        super().clear()
+        self._changed()
+
+    def move_to_end(self, key, last=True):
+        super().move_to_end(key, last=last)
+        self._changed()
+
+    def copy(self):
+        return OrderedDict(self)
+
+    def __reduce__(self):
+        # Pickles and copies as a plain OrderedDict; Model rewraps it on assignment
+        return (OrderedDict, (list(self.items()),))
+
+
+# Model.__dict__ entries that record edits rather than describe the model
+_MODEL_BOOKKEEPING = frozenset(('_edit_version', '_edit_listeners', '_template_ref', '_template_version'))
+# Bookkeeping that refers to other live objects: not copied, pickled or compared
+_MODEL_LIVE_REFS = frozenset(('_edit_listeners', '_template_ref'))
+
 class Model(object):
     """
     Models use an abstract representation of the function
@@ -256,6 +328,97 @@ class Model(object):
 
     def __getnewargs_ex__(self):
         return ((self._dbe, self.components, self.phase_name,), {'parameters': self._parameters_arg})
+
+    # Edit tracking.
+    #
+    # Models stay editable in place: assigning a public attribute (``mod.TC = ...``,
+    # ``mod.MYPROP = expr``, ``mod.models = {...}``) or changing ``mod.models`` in place
+    # increments ``_edit_version`` and calls the registered edit listeners. A Workspace
+    # listens to its Models and rebuilds what it compiled from them. Attributes whose
+    # names start with an underscore are internal (caches, references) and are not edits.
+    # Changing a list or set attribute in place (e.g. ``mod.components.append``) is not
+    # tracked; derived attributes are computed in __init__, so that never had an effect.
+
+    def __setattr__(self, name, value):
+        if name == 'models' and not (isinstance(value, _TrackedModelDict) and value._owner is not None
+                                     and value._owner() is self):
+            value = _TrackedModelDict(value, owner=self)
+        object.__setattr__(self, name, value)
+        if name[:1] != '_':
+            self._mark_edited()
+
+    def _mark_edited(self):
+        d = self.__dict__
+        d['_edit_version'] = d.get('_edit_version', 0) + 1
+        listeners = d.get('_edit_listeners')
+        if listeners:
+            for ref in tuple(listeners):
+                callback = ref()
+                if callback is None:
+                    try:
+                        listeners.remove(ref)
+                    except ValueError:
+                        pass
+                else:
+                    callback(self)
+
+    def _add_edit_listener(self, bound_method):
+        "Call bound_method(model) after every edit of this Model. The listener is held weakly."
+        listeners = self.__dict__.setdefault('_edit_listeners', [])
+        for ref in listeners:
+            if ref() == bound_method:
+                return
+        listeners.append(weakref.WeakMethod(bound_method))
+
+    def _private_copy(self):
+        """
+        A copy that can be edited without affecting this Model.
+
+        Expressions are immutable, so they are shared; the contributions dict and the
+        list/dict/set attributes are copied. Edit listeners are not copied. Until it is
+        edited, the copy keys shared caches on the Model it was copied from (see _sharing_key).
+        """
+        new = object.__new__(type(self))
+        state = {}
+        for key, value in self.__dict__.items():
+            if key in _MODEL_LIVE_REFS:
+                continue
+            value_type = type(value)
+            if value_type is list or value_type is dict or value_type is set:
+                value = value_type(value)
+            state[key] = value
+        state['models'] = _TrackedModelDict(self.__dict__.get('models', ()), owner=new)
+        state['_template_ref'] = weakref.ref(self._sharing_key())
+        state['_template_version'] = state.get('_edit_version', 0)
+        new.__dict__.update(state)
+        return new
+
+    def _sharing_key(self):
+        """
+        The object that caches keyed on Model identity should use: for an unedited private
+        copy, the Model it was copied from (so copies share cached work); otherwise self.
+        """
+        d = self.__dict__
+        ref = d.get('_template_ref')
+        if ref is not None and d.get('_edit_version', 0) == d.get('_template_version'):
+            template = ref()
+            if template is not None:
+                return template
+        return self
+
+    def __getstate__(self):
+        state = {key: value for key, value in self.__dict__.items()
+                 if key not in _MODEL_LIVE_REFS and key != '_template_version'}
+        if 'models' in state:
+            state['models'] = OrderedDict(state['models'])
+        return state
+
+    def __setstate__(self, state):
+        state = dict(state)
+        models = state.pop('models', None)
+        self.__dict__.update(state)
+        if models is not None:
+            self.__dict__['models'] = _TrackedModelDict(models, owner=self)
 
     def __init__(self, dbe, comps, phase_name, parameters=None):
         self._dbe = dbe
@@ -425,7 +588,9 @@ class Model(object):
         elif type(self) != type(other):
             return False
         else:
-            return self.__dict__ == other.__dict__
+            mine = {k: val for k, val in self.__dict__.items() if k not in _MODEL_BOOKKEEPING}
+            theirs = {k: val for k, val in other.__dict__.items() if k not in _MODEL_BOOKKEEPING}
+            return mine == theirs
 
     def __ne__(self, other):
         return not self.__eq__(other)

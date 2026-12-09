@@ -1,7 +1,6 @@
 """Defines a class for internally representing arrays used in equilibrium calculations"""
 
 import numpy as np
-from xarray import Dataset
 
 
 class LightDataset:
@@ -57,6 +56,7 @@ class LightDataset:
 
     def get_dataset(self):
         """Build an xarray Dataset"""
+        from xarray import Dataset
         return Dataset(self.data_vars, self.coords, self.attrs)
 
     def __getitem__(self, item):
@@ -94,3 +94,11 @@ class LightDataset:
     def add_variable(self, var, coord, value):
         self.data_vars[var] = (coord, value)
         setattr(self, var, value)
+
+
+def __getattr__(name):
+    # Dataset used to be imported here; keep it importable without loading xarray at import time
+    if name == 'Dataset':
+        from xarray import Dataset
+        return Dataset
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

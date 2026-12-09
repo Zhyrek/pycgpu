@@ -4,7 +4,7 @@ The utils module handles helper routines for equilibrium calculation.
 import pycalphad.variables as v
 from pycalphad.core.halton import halton
 from pycalphad.core.constants import MIN_SITE_FRACTION, ALLOWED_NET_CHARGE
-from pycalphad.property_framework.units import Q_
+from pycalphad.property_framework.units import is_quantity
 from symengine import Symbol
 import numpy as np
 import operator
@@ -92,7 +92,7 @@ def unpack_condition(tup):
             return np.arange(tup[0], tup[1], tup[2], dtype=np.float64)
         else:
             raise ValueError('Condition tuple is length {}'.format(len(tup)))
-    elif isinstance(tup, Q_):
+    elif is_quantity(tup):
         return tup
     elif isinstance(tup, Iterable) and np.ndim(tup) != 0:
         return [float(x) for x in tup]
@@ -558,3 +558,11 @@ def generate_symmetric_group(configuration, symmetry):
             new_config.insert(fixed_idx, configuration[fixed_idx])
         symmetrically_distinct_configurations.add(tuple(new_config))
     return sorted(symmetrically_distinct_configurations, key=canonical_sort_key)
+
+
+def __getattr__(name):
+    # Q_ used to be imported here; keep it importable without loading pint at import time
+    if name == 'Q_':
+        from pycalphad.property_framework.units import get_Q
+        return get_Q()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

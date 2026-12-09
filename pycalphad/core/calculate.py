@@ -14,7 +14,6 @@ from pycalphad import ConditionError
 from pycalphad.codegen.phase_record_factory import PhaseRecordFactory
 from pycalphad.core.cache import lru_cache
 from pycalphad.core.light_dataset import LightDataset
-from pycalphad.core.polytope import sample
 from pycalphad.model import Model
 from pycalphad.core.utils import endmember_matrix, extract_parameters, \
     get_pure_elements, filter_phases, instantiate_models, point_sample, \
@@ -163,6 +162,7 @@ def _sample_phase_constitution(model, sampler, fixed_grid, pdens, phase_local_co
             num_points = (pdens ** 2) * (constraint_jac.shape[1] - constraint_jac.shape[0])
             num_points = min(num_points, MAX_EXTRA_POINTS)
             try:
+                from pycalphad.core.polytope import sample
                 extra_points = sample(num_points, np.full(constraint_jac.shape[1], MIN_SITE_FRACTION),
                                       np.ones(constraint_jac.shape[1]), A2=constraint_jac, b2=constraint_rhs)
             except ValueError:

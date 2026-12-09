@@ -19,7 +19,7 @@ from pycalphad.io.database import Database
 from pycalphad.variables import Species, StateVariable
 from pycalphad.core.conditions import Conditions, ConditionError
 from pycalphad.property_framework import ComputableProperty, as_property
-from pycalphad.property_framework.units import as_quantity, Q_, to_display_units
+from pycalphad.property_framework.units import as_quantity, is_quantity, get_Q, to_display_units
 from runtype import isa
 from runtype.pytypes import Dict, List, Sequence, SumType, Mapping, NoneType
 from typing import TypeVar
@@ -33,7 +33,7 @@ def _adjust_conditions(conds) -> OrderedDict[StateVariable, List[float]]:
     for key, value in sorted(conds.items(), key=str):
         key = as_property(key)
         # If conditions have units, convert to impl units and strip them
-        if isinstance(value, Q_):
+        if is_quantity(value):
             value = value.to(key.implementation_units).magnitude
         if isinstance(key, v.MoleFraction):
             vals = unpack_condition(value)
@@ -45,7 +45,7 @@ def _adjust_conditions(conds) -> OrderedDict[StateVariable, List[float]]:
         else:
             new_conds[key] = unpack_condition(value)
         if getattr(key, 'display_units', '') != '':
-            new_conds[key] = Q_(new_conds[key], units=key.display_units).to(key.implementation_units)
+            new_conds[key] = get_Q()(new_conds[key], units=key.display_units).to(key.implementation_units)
     return new_conds
 
 class ComponentList:
@@ -349,10 +349,10 @@ class Workspace:
 
     def recompute(self):
         # Assumes implementation units from this point
-        unitless_conds = OrderedDict((key, as_quantity(key, value).to(key.implementation_units).magnitude) for key, value in self.conditions.items())
+        unitless_conds = OrderedDict(self.conditions.items(units='implementation_units'))
         str_conds = OrderedDict((str(key), value) for key, value in unitless_conds.items())
-        local_conds = {key: as_quantity(key, value).to(key.implementation_units).magnitude
-                       for key, value in self.conditions.items()
+        local_conds = {key: value
+                       for key, value in unitless_conds.items()
                        if getattr(key, 'phase_name', None) is not None}
         state_variables = self.phase_record_factory.state_variables
         self.phase_record_factory.update_parameters(self.parameters.unwrap())
@@ -540,3 +540,11 @@ class Workspace:
 
     def copy(self):
         return copy(self)
+
+
+def __getattr__(name):
+    # Q_ used to be imported here; keep it importable without loading pint at import time
+    if name == 'Q_':
+        from pycalphad.property_framework.units import get_Q
+        return get_Q()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

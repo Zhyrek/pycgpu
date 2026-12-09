@@ -48,13 +48,16 @@ class TokenParser():
         self._tokens_deque = deque(self._current_line.split())
 
     def __getitem__(self, i: int):
-        # Instantiate a new TokenParser for the current state so we can look ahead without messing up our line numbers
-        lines = "\n".join(deque([" ".join(self._tokens_deque)]) + self._lines_deque)
-        tmp_parser = TokenParser(lines)
-        if i > 0:
-            for _ in range(i - 1):
-                token = tmp_parser._next()
-        return tmp_parser._next()
+        target = i - 1 if i > 0 else 0
+        if target < len(self._tokens_deque):
+            return self._tokens_deque[target]
+        rem = target - len(self._tokens_deque)
+        for line in self._lines_deque:
+            toks = line.split()
+            if rem < len(toks):
+                return toks[rem]
+            rem -= len(toks)
+        raise IndexError("pop from an empty deque")
 
     def _next(self):
         try:
@@ -633,9 +636,13 @@ class SUBQExcessQuadruplet:
         species_dict = {s.name: s for s in dbf.species}
         if addtl_mixing_const is not None:
             if not isinstance(addtl_mixing_const, list):
-                additional_mixing_constituent = species_dict.get(addtl_mixing_const.upper(), v.Species(addtl_mixing_const))
+                su = addtl_mixing_const.upper()
+                additional_mixing_constituent = species_dict[su] if su in species_dict else v.Species(addtl_mixing_const)
             else:
-                additional_mixing_constituent = [species_dict.get(spec.upper(), v.Species(spec)) for spec in addtl_mixing_const]
+                additional_mixing_constituent = [
+                    species_dict[su] if (su := spec.upper()) in species_dict else v.Species(spec)
+                    for spec in addtl_mixing_const
+                ]
         else:
             additional_mixing_constituent = v.Species(None)
 

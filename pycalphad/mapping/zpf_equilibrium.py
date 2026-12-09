@@ -12,6 +12,7 @@ from pycalphad.property_framework.computed_property import JanssonDerivative
 
 from pycalphad.mapping.primitives import Node, Point
 import pycalphad.mapping.utils as map_utils
+from pycalphad.mapping._global_min_cache import get_global_min_grid
 
 _log = logging.getLogger(__name__)
 
@@ -112,6 +113,36 @@ def _find_global_min_cs(point: Point, system_info: dict, pdens = 500, tol = 1e-5
 
     # Get driving force and find index that maximized driving force
     state_conds = {str(key): point.global_conditions[key] for key in point.global_conditions if map_utils.is_state_variable(key)}
+    # Fast path: the same computation on a cached sample grid (see _global_min_cache.py).
+    # It falls back to calculate() for any input it does not reproduce exactly.
+    grid = get_global_min_grid(system_info, pdens)
+    sv_vals = None
+    if grid is not None and len(point.stable_composition_sets) > 0 \
+            and all(k in grid.sv_name_set for k in state_conds):
+        sv_vals = np.array([float(np.asarray(state_conds[name]).flat[0]) if name in state_conds
+                            else (1.0 if name == "N" else np.nan) for name in grid.sv_names])
+        # calculate() requires every state variable, defaults N to 1 and rejects N != 1
+        if np.isnan(sv_vals).any() or (grid.n_index >= 0 and sv_vals[grid.n_index] != 1.0):
+            sv_vals = None
+    if sv_vals is not None:
+        x, gm = grid.evaluate(sv_vals, tuple(sv_vals.tolist()))
+        mu = np.atleast_1d(np.squeeze(point.chemical_potentials))
+        dGs = np.dot(x, mu) - gm
+        eq_sv = np.array(point.stable_composition_sets[0].dof[:grid.num_sv], dtype=np.float64)
+        cs = None
+        dG = 0
+        for entry, local_idx, sampled_dg in grid.select_candidates(dGs, num_candidates):
+            test_cs, test_dg = grid.dormant_driving_force(entry, local_idx, sv_vals, eq_sv, mu)
+            if _log.isEnabledFor(logging.DEBUG):
+                _log.debug(f"Testing phase {entry.phase_name} with dG={sampled_dg} -> {test_dg} for global min.")
+            if test_dg > dG:
+                dG = test_dg
+                cs = test_cs
+        if dG < tol:
+            return None
+        else:
+            return cs, dG
+
     samples = calculate(dbf, comps, phases, model=models, phase_records=phase_records, output="GM", to_xarray=False, pdens=pdens, **state_conds)
     # Since we index y, phase_ids and dGs, we need to make sure they have 
     # the following shape (where N = number of samples, C = number of components, 

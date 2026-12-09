@@ -4,12 +4,18 @@ import numpy as np
 cimport cython
 from libc.stdlib cimport malloc, free
 from libc.math cimport fabs, fmax, INFINITY
+from libcpp.string cimport string
+from libcpp.utility cimport pair
+from libcpp.unordered_map cimport unordered_map
+from cython.operator cimport dereference as deref
 cimport scipy.linalg.cython_lapack as cython_lapack
 
 # Points are searched in blocks of consecutive grid points, each with a bounding box and a lower bound on
-# its driving forces (extending the fork branch perf/hyperplane-pruning).
+# its driving forces (extending the fork branch perf/hyperplane-pruning). MEMO_BYTES bounds the memo of
+# search results that conditions sharing a grid slice reuse (see HullGridIndex.hyperplane_solve).
 cdef enum:
     BLOCK_SIZE = 32
+    MEMO_BYTES = 16 * 1024 * 1024
 # Block states
 cdef enum:
     BLOCK_UNSEEN = 0     # box not computed yet
@@ -370,8 +376,11 @@ cdef class HullGridIndex:
         self.stat_iters = 0
         self.stat_blocks_checked = 0
         self.stat_blocks_evaled = 0
+        self.stat_memo_hits = 0
 
         cdef Py_ssize_t N = max(self.num_components, 1)
+        # Bound the memo to roughly MEMO_BYTES of keys and nodes
+        self._memo_cap = max(4096, MEMO_BYTES // (64 + 8 * N))
         cdef Py_ssize_t nb = max(self.num_blocks, 1)
         self.block_state = <int*>malloc(nb * sizeof(int))
         self.block_data = <double*>malloc(nb * self.record_size * sizeof(double))
@@ -558,6 +567,8 @@ cdef class HullGridIndex:
         cdef double lowest_df = 0.0
         cdef double out_energy = 0.0
         cdef int err = 0
+        cdef string memo_key
+        cdef unordered_map[string, pair[Py_ssize_t, double]].iterator memo_it
 
         if num_lincomb + 1 > self._scratch_cap:
             free(self._constraint_matrix)
@@ -679,7 +690,19 @@ cdef class HullGridIndex:
                     break
                 for ici in range(simplex_size):
                     candidate_potentials[free_chempot_indices[ici]] = free_candidate_potentials[ici]
-                min_df = self.find_lowest_df(candidate_potentials, candidate_simplex, simplex_size, 1e10, &lowest_df)
+                # The search result depends only on the potentials (the global minimum, first index on ties),
+                # and conditions on the same grid often reach identical potentials, notably while artificial
+                # vertices remain in the simplex. Reuse such results exactly.
+                memo_key.assign(<const char*>candidate_potentials, num_components * sizeof(double))
+                memo_it = self._memo.find(memo_key)
+                if memo_it != self._memo.end():
+                    min_df = deref(memo_it).second.first
+                    lowest_df = deref(memo_it).second.second
+                    self.stat_memo_hits += 1
+                else:
+                    min_df = self.find_lowest_df(candidate_potentials, candidate_simplex, simplex_size, 1e10, &lowest_df)
+                    if <Py_ssize_t>self._memo.size() < self._memo_cap:
+                        self._memo.insert(pair[string, pair[Py_ssize_t, double]](memo_key, pair[Py_ssize_t, double](min_df, lowest_df)))
                 for i in range(simplex_size):
                     best_guess_simplex[i] = candidate_simplex[i]
                 for i in range(simplex_size):

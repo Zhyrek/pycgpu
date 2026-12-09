@@ -1,4 +1,7 @@
 # distutils: language = c++
+from libcpp.unordered_map cimport unordered_map
+from libcpp.string cimport string
+from libcpp.utility cimport pair
 
 cdef class HullGridIndex:
     cdef double[:, ::1] _compositions_mv
@@ -17,6 +20,10 @@ cdef class HullGridIndex:
     cdef readonly Py_ssize_t stat_iters
     cdef readonly Py_ssize_t stat_blocks_checked
     cdef readonly Py_ssize_t stat_blocks_evaled
+    cdef readonly Py_ssize_t stat_memo_hits
+    # Exact memo of driving-force searches, keyed by the bits of the potentials vector
+    cdef unordered_map[string, pair[Py_ssize_t, double]] _memo
+    cdef Py_ssize_t _memo_cap
     # Reusable scratch buffers for hyperplane_solve
     cdef Py_ssize_t _scratch_cap
     cdef int* _best_guess_simplex

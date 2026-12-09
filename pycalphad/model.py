@@ -4,6 +4,7 @@ calculations under specified conditions.
 """
 import copy
 import itertools
+import re
 import warnings
 from symengine import exp, log, Abs, Add, And, Float, Mul, Piecewise, Pow, S, sin, StrictGreaterThan, Symbol, zoo, oo
 from tinydb import where
@@ -24,6 +25,14 @@ except ImportError:
 # Maximum number of levels deep we check for symbols that are functions of
 # other symbols
 _MAX_PARAM_NESTING = 32
+_WILDCARD_SPECIES = v.Species('*')
+_VA_SPECIES = v.Species('VA')
+_LNTHETA_RE = re.compile(r'LNTHETA[0-9]+')
+
+
+def _uses_parameter_index(dbe):
+    "True if dbe's parameters can be read from its per-phase index instead of TinyDB queries."
+    return isinstance(dbe, Database) and dbe._uses_parameter_index()
 
 
 def _innermost_first(expr, cls):
@@ -633,11 +642,11 @@ class Model(object):
             if ionic_liquid_2SL and len(constituent_array) == 1:
                 param_sublattice = constituent_array[0]
                 model_anion_sublattice = self.constituents[1]
-                if (set(param_sublattice).issubset(model_anion_sublattice) or (param_sublattice[0] == v.Species('*'))):
+                if (set(param_sublattice).issubset(model_anion_sublattice) or (param_sublattice[0] == _WILDCARD_SPECIES)):
                     return True
             return False
         for param_sublattice, model_sublattice in zip(constituent_array, self.constituents):
-            if not (set(param_sublattice).issubset(model_sublattice) or (param_sublattice[0] == v.Species('*'))):
+            if not (set(param_sublattice).issubset(model_sublattice) or (param_sublattice[0] == _WILDCARD_SPECIES)):
                 return False
         return True
 
@@ -646,18 +655,20 @@ class Model(object):
         Return True if the constituent_array is valid and has exactly one
         species in every sublattice.
         """
-        if not self._array_validity(constituent_array):
-            return False
-        return not any(len(sublattice) != 1 for sublattice in constituent_array)
+        for sublattice in constituent_array:
+            if len(sublattice) != 1:
+                return False
+        return self._array_validity(constituent_array)
 
     def _interaction_test(self, constituent_array):
         """
         Return True if the constituent_array is valid and has more than one
         species in at least one sublattice.
         """
-        if not self._array_validity(constituent_array):
-            return False
-        return any([len(sublattice) > 1 for sublattice in constituent_array])
+        for sublattice in constituent_array:
+            if len(sublattice) > 1:
+                return self._array_validity(constituent_array)
+        return False
 
     @property
     def _site_ratio_normalization(self):
@@ -748,14 +759,18 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_query = (
-            (where("phase_name") == phase.name) &
-            (where("parameter_type") == "QKT") &
-            (where('constituent_array').test(self._array_validity))
-        )
-        param_search = dbe.search
-
-        params = param_search(param_query)
+        if _uses_parameter_index(dbe):
+            candidates = dbe._get_phase_parameters(phase.name, 'QKT')
+            if not candidates:
+                return S.Zero
+            params = [p for p in candidates if self._array_validity(p['constituent_array'])]
+        else:
+            param_query = (
+                (where("phase_name") == phase.name) &
+                (where("parameter_type") == "QKT") &
+                (where('constituent_array').test(self._array_validity))
+            )
+            params = dbe.search(param_query)
         kohler_toop_xs = S.Zero
         for param in params:
             mixing_term = S.One
@@ -800,24 +815,29 @@ class Model(object):
         3. If we have cations and no (charged) anions, the cations and neutrals are merged into a single sublattice without vacancies
         4. A parameter with no cations or no anions replaces y_C by y_VA*y_C and is multiplied by Q
         """
-        rk_terms = []
-
-        # search for desired parameters
         params = param_search(param_query)
+        return self._redlich_kister_sum_params(phase, params, param_search=param_search)
+
+    def _redlich_kister_sum_params(self, phase, params, param_search=None, dbe=None):
+        if not params:
+            return S.Zero
+        rk_terms = []
+        # Make a mutable copy only if we might extend for ternary parameters
+        params = list(params)
         ionic_liquid_2SL = phase.model_hints.get('ionic_liquid_2SL', False)
         for param in params:
             # iterate over every sublattice
             mixing_term = S.One
             constituent_array = param['constituent_array']
             if ionic_liquid_2SL:
-                if constituent_array[0][0] == v.Species('*'):
+                if constituent_array[0][0] == _WILDCARD_SPECIES:
                     # A wildcard for the cations removes the cation sublattice
                     constituent_array = constituent_array[1:]
                 cations_present = any(sp.charge > 0 for subl in constituent_array for sp in subl)
                 anions_present = any(sp.charge < 0 for subl in constituent_array for sp in subl)
                 if cations_present and not anions_present:
                     # Without anions, the cations and neutral species mix as if on one sublattice
-                    constituent_array = (tuple(sp for subl in constituent_array for sp in subl if sp != v.Species('VA')),)
+                    constituent_array = (tuple(sp for subl in constituent_array for sp in subl if sp != _VA_SPECIES),)
             param_subl_dof = [len(subl) for subl in constituent_array]
             mixing_sublattice_indices = [subl_index for subl_index, dof in enumerate(param_subl_dof) if dof > 1]
             if len(mixing_sublattice_indices) > 1 and max(param_subl_dof) > 2:
@@ -825,7 +845,7 @@ class Model(object):
             for subl_index, comps in enumerate(constituent_array):
                 comp_symbols = None
                 # convert strings to symbols
-                if comps[0] == v.Species('*'):
+                if comps[0] == _WILDCARD_SPECIES:
                     # Handle wildcards in constituent array
                     comp_symbols = \
                         [
@@ -843,7 +863,7 @@ class Model(object):
                         # equivalent to a no-op for the first sublattice.
                         comp_symbols = [v.SiteFraction(phase.name, (0 if comp.charge > 0 else 1), comp) for comp in comps]
                         charged_symbols = [sitefrac for sitefrac in comp_symbols if sitefrac.species.charge != 0 and sitefrac.species.number_of_atoms > 0]
-                        va_symbols = [sitefrac for sitefrac in comp_symbols if sitefrac.species == v.Species('VA')]
+                        va_symbols = [sitefrac for sitefrac in comp_symbols if sitefrac.species == _VA_SPECIES]
                         neutral_symbols = [sitefrac for sitefrac in comp_symbols if sitefrac.species.charge == 0 and sitefrac.species.number_of_atoms > 0]
                         comp_symbols = charged_symbols + va_symbols + neutral_symbols
                     else:
@@ -890,14 +910,21 @@ class Model(object):
                     # We need to handle this case.
                     if param['parameter_order'] == 0:
                         # are _any_ of the other parameter_orders specified?
-                        ternary_param_query = (
-                            (where('phase_name') == param['phase_name']) & \
-                            (where('parameter_type') == \
-                                param['parameter_type']) & \
-                            (where('constituent_array') == \
-                                param['constituent_array'])
-                        )
-                        other_tern_params = param_search(ternary_param_query)
+                        if dbe is not None:
+                            ca = param['constituent_array']
+                            other_tern_params = [
+                                p for p in dbe._get_phase_parameters(param['phase_name'], param['parameter_type'])
+                                if p['constituent_array'] == ca
+                            ]
+                        else:
+                            ternary_param_query = (
+                                (where('phase_name') == param['phase_name']) & \
+                                (where('parameter_type') == \
+                                    param['parameter_type']) & \
+                                (where('constituent_array') == \
+                                    param['constituent_array'])
+                            )
+                            other_tern_params = param_search(ternary_param_query)
                         if len(other_tern_params) == 1 and \
                             other_tern_params[0] == param:
                             # only the current parameter is specified
@@ -913,7 +940,7 @@ class Model(object):
                     mixing_term *= comp_symbols[param['parameter_order']].subs(
                         self._Muggianu_correction_dict(comp_symbols))
             if ionic_liquid_2SL and not (cations_present and anions_present):
-                va = v.SiteFraction(phase.name, 1, v.Species('VA'))
+                va = v.SiteFraction(phase.name, 1, _VA_SPECIES)
                 mixing_term = mixing_term.xreplace({sym: sym * va for sym in mixing_term.free_symbols if sym.species.charge > 0})
                 # This parameter is normalized differently due to the variable charge valence of vacancies
                 mixing_term *= self.site_ratios[1]
@@ -926,24 +953,43 @@ class Model(object):
             rk_terms.append(mixing_term * param_val)
         return Add(*rk_terms)
 
+    def _fast_rk_sum(self, phase, dbe, param_type, filter_fn, fallback_query_fn, phase_name=None):
+        """redlich_kister_sum of the parameters of phase_name (default phase.name) of param_type (a str or
+        a tuple of them) that pass filter_fn. Reads the Database's per-phase parameter index unless
+        redlich_kister_sum or Database.search is overridden; then fallback_query_fn() builds the TinyDB query."""
+        if type(self).redlich_kister_sum is Model.redlich_kister_sum and _uses_parameter_index(dbe):
+            phase_name = phase.name if phase_name is None else phase_name
+            if isinstance(param_type, tuple):
+                candidates = dbe._get_phase_parameters_by_types(phase_name, param_type)
+            else:
+                candidates = dbe._get_phase_parameters(phase_name, param_type)
+            if not candidates:
+                return S.Zero
+            params = [p for p in candidates if filter_fn(p)]
+            if not params:
+                return S.Zero
+            return self._redlich_kister_sum_params(phase, params, dbe=dbe)
+        return self.redlich_kister_sum(phase, dbe.search, fallback_query_fn())
+
     def reference_energy(self, dbe):
         """
         Returns the weighted average of the endmember energies
         in symbolic form.
         """
-        pure_param_query = (
-            (where('phase_name') == self.phase_name) & \
-            (where('parameter_order') == 0) & \
-            (where('parameter_type') == "G") & \
-            (where('constituent_array').test(self._purity_test))
-        )
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
-        pure_energy_term = self.redlich_kister_sum(phase, param_search,
-                                                   pure_param_query)
-        return pure_energy_term
+        return self._fast_rk_sum(
+            phase, dbe, 'G',
+            lambda p: p.get('parameter_order') == 0 and self._purity_test(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == self.phase_name) &
+                (where('parameter_order') == 0) &
+                (where('parameter_type') == "G") &
+                (where('constituent_array').test(self._purity_test))
+            ),
+            phase_name=self.phase_name,
+        )
 
     def ideal_mixing_energy(self, dbe):
         #pylint: disable=W0613
@@ -982,14 +1028,17 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
-        param_query = (
-            (where('phase_name') == self.phase_name) & \
+        excess_term = self._fast_rk_sum(
+            phase, dbe, ('G', 'L'),
+            lambda p: self._interaction_test(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == self.phase_name) &
                 ((where('parameter_type') == 'G') |
-                 (where('parameter_type') == 'L')) & \
+                 (where('parameter_type') == 'L')) &
                 (where('constituent_array').test(self._interaction_test))
-            )
-        excess_term = self.redlich_kister_sum(phase, param_search, param_query)
+            ),
+            phase_name=self.phase_name,
+        )
         excess_term += self.kohler_toop_excess_sum(dbe)
         return excess_term
 
@@ -1003,7 +1052,6 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
         self.TC = self.curie_temperature = S.Zero
         self.BMAG = self.beta = S.Zero
         if 'ihj_magnetic_structure_factor' not in phase.model_hints:
@@ -1018,27 +1066,30 @@ class Model(object):
             # Apply improved magnetic model which does not use AFM / Weiss factor
             return self.xiong_magnetic_energy(dbe)
 
-        bm_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'BMAGN') & \
-            (where('constituent_array').test(self._array_validity))
+        mean_magnetic_moment = self._fast_rk_sum(
+            phase, dbe, 'BMAGN',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'BMAGN') &
+                (where('constituent_array').test(self._array_validity))
+            ),
         )
-        tc_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'TC') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-
-        mean_magnetic_moment = \
-            self.redlich_kister_sum(phase, param_search, bm_param_query)
         beta = mean_magnetic_moment / Piecewise(
             (afm_factor, mean_magnetic_moment <= 0),
             (1., True)
             )
         self.BMAG = self.beta = self.symbol_replace(beta, self._symbols)
 
-        curie_temp = \
-            self.redlich_kister_sum(phase, param_search, tc_param_query)
+        curie_temp = self._fast_rk_sum(
+            phase, dbe, 'TC',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'TC') &
+                (where('constituent_array').test(self._array_validity))
+            ),
+        )
         tc = curie_temp / Piecewise(
             (afm_factor, curie_temp <= 0),
             (1., True)
@@ -1084,7 +1135,6 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
         self.TC = self.curie_temperature = S.Zero
         if 'ihj_magnetic_structure_factor' not in phase.model_hints:
             return S.Zero
@@ -1097,31 +1147,35 @@ class Model(object):
         if afm_factor != 0:
             raise ValueError('Xiong model called with nonzero AFM / Weiss factor')
 
-        nt_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'NT') & \
-            (where('constituent_array').test(self._array_validity))
+        mean_magnetic_moment = self._fast_rk_sum(
+            phase, dbe, 'BMAGN',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'BMAGN') &
+                (where('constituent_array').test(self._array_validity))
+            ),
         )
-
-        bm_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'BMAGN') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-        tc_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'TC') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-
-        mean_magnetic_moment = \
-            self.redlich_kister_sum(phase, param_search, bm_param_query)
         beta = mean_magnetic_moment
 
-        curie_temp = \
-            self.redlich_kister_sum(phase, param_search, tc_param_query)
-        neel_temp = \
-            self.redlich_kister_sum(phase, param_search, nt_param_query)
+        curie_temp = self._fast_rk_sum(
+            phase, dbe, 'TC',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'TC') &
+                (where('constituent_array').test(self._array_validity))
+            ),
+        )
+        neel_temp = self._fast_rk_sum(
+            phase, dbe, 'NT',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'NT') &
+                (where('constituent_array').test(self._array_validity))
+            ),
+        )
 
         self.TC = self.curie_temperature = self.symbol_replace(curie_temp, self._symbols)
         self.NT = self.neel_temperature = self.symbol_replace(neel_temp, self._symbols)
@@ -1164,13 +1218,15 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
-        gd_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'GD') & \
-            (where('constituent_array').test(self._array_validity))
+        gd = self._fast_rk_sum(
+            phase, dbe, 'GD',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: (
+                (where('phase_name') == phase.name) &
+                (where('parameter_type') == 'GD') &
+                (where('constituent_array').test(self._array_validity))
+            ),
         )
-        gd = self.redlich_kister_sum(phase, param_search, gd_param_query)
         if gd == S.Zero:
             return S.Zero
         return -v.R * v.T * log(1 + exp(-gd / (v.R * v.T)))
@@ -1188,7 +1244,14 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
+
+        use_index = type(self).redlich_kister_sum is Model.redlich_kister_sum and _uses_parameter_index(dbe)
+        if use_index:
+            phase_params = dbe._get_phase_parameters(phase.name)
+            has_theta = 'THETA' in phase_params
+            lntheta_types = [pt for pt in phase_params if _LNTHETA_RE.match(pt)]
+            if not has_theta and not lntheta_types:
+                return S.Zero
 
         def _query(parameter_type):
             return (
@@ -1199,28 +1262,47 @@ class Model(object):
 
         result = S.Zero
 
-        lntheta = self.redlich_kister_sum(phase, param_search, _query('THETA'))
+        lntheta = self._fast_rk_sum(
+            phase, dbe, 'THETA',
+            lambda p: self._array_validity(p['constituent_array']),
+            lambda: _query('THETA'),
+        )
         if lntheta != S.Zero:
             result += v.R * self._einstein_function(exp(lntheta))
 
-        # LNTHETA parameters are per-mole-atoms that we convert to per-mole formula
-        num_atoms = self._site_ratio_normalization
         # we can't preform arbitrary RK sum because
         # 1. the normal missing parameter convention of theta_i = 0 is invalid
         # 2. each LNTHETA parameter is matched to a THETAF parameter
         # so we dynamically accept any integer-indexed LNTHETA parameter
-        lntheta_query = (
-                (where('phase_name') == phase.name) & \
-                (where('parameter_type').matches("LNTHETA[0-9]+")) & \
-                (where('constituent_array').test(self._array_validity))
+        if use_index:
+            lntheta_parameters = sorted(
+                pt for pt in lntheta_types
+                if any(self._array_validity(p['constituent_array']) for p in phase_params[pt])
             )
-        lntheta_parameters = sorted({x["parameter_type"] for x in param_search(lntheta_query)})
-        for lntheta_param in lntheta_parameters:
-            lntheta_i = self.redlich_kister_sum(phase, param_search, _query(lntheta_param))
-            # add the matching weight
-            weight_param = lntheta_param.replace("LNTHETA", "THETAF")
-            weight_i = self.redlich_kister_sum(phase, param_search, _query(weight_param))
-            result += weight_i * num_atoms * v.R * self._einstein_function(exp(lntheta_i))
+        else:
+            lntheta_query = (
+                    (where('phase_name') == phase.name) & \
+                    (where('parameter_type').matches("LNTHETA[0-9]+")) & \
+                    (where('constituent_array').test(self._array_validity))
+                )
+            lntheta_parameters = sorted({x["parameter_type"] for x in dbe.search(lntheta_query)})
+        if lntheta_parameters:
+            # LNTHETA parameters are per-mole-atoms that we convert to per-mole formula
+            num_atoms = self._site_ratio_normalization
+            for lntheta_param in lntheta_parameters:
+                lntheta_i = self._fast_rk_sum(
+                    phase, dbe, lntheta_param,
+                    lambda p: self._array_validity(p['constituent_array']),
+                    lambda pt=lntheta_param: _query(pt),
+                )
+                # add the matching weight
+                weight_param = lntheta_param.replace("LNTHETA", "THETAF")
+                weight_i = self._fast_rk_sum(
+                    phase, dbe, weight_param,
+                    lambda p: self._array_validity(p['constituent_array']),
+                    lambda pt=weight_param: _query(pt),
+                )
+                result += weight_i * num_atoms * v.R * self._einstein_function(exp(lntheta_i))
         return result
 
     @staticmethod
@@ -1611,54 +1693,44 @@ class Model(object):
         phase = dbe.phases[self.phase_name]
         if phase.model_hints.get('ordered_phase', False):
             phase = _extend_ordered_if_subset_of_disorder(dbe, self.components, phase)
-        param_search = dbe.search
 
-        V0_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'V0') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-
-        VA_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'VA') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-
-        VK_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'VK') & \
-            (where('constituent_array').test(self._array_validity))
-        )
-
-        VC_param_query = (
-            (where('phase_name') == phase.name) & \
-            (where('parameter_type') == 'VC') & \
-            (where('constituent_array').test(self._array_validity))
-        )
+        def _vol_rk(ptype):
+            return self._fast_rk_sum(
+                phase, dbe, ptype,
+                lambda p: self._array_validity(p['constituent_array']),
+                lambda: (
+                    (where('phase_name') == phase.name) &
+                    (where('parameter_type') == ptype) &
+                    (where('constituent_array').test(self._array_validity))
+                ),
+            )
 
         # V0 is given in databases per mole of formula
-        V0 = self.symbol_replace(self.redlich_kister_sum(phase, param_search, V0_param_query), self._symbols)
-        self.V0 = V0 / self._site_ratio_normalization
+        V0 = self.symbol_replace(_vol_rk('V0'), self._symbols)
+        self.V0 = S.Zero if V0 == S.Zero else V0 / self._site_ratio_normalization
         # VA is a dimensionless integrated thermal expansion
-        self.VA = VA = self.symbol_replace(self.redlich_kister_sum(phase, param_search, VA_param_query), self._symbols)
+        self.VA = VA = self.symbol_replace(_vol_rk('VA'), self._symbols)
         # TODO: unsure about the normalization of VK and VC parameters
-        self.VK = VK = self.symbol_replace(self.redlich_kister_sum(phase, param_search, VK_param_query), self._symbols)
-        self.VC = VC = self.symbol_replace(self.redlich_kister_sum(phase, param_search, VC_param_query), self._symbols)
+        self.VK = VK = self.symbol_replace(_vol_rk('VK'), self._symbols)
+        self.VC = VC = self.symbol_replace(_vol_rk('VC'), self._symbols)
 
         # nonmagnetic contribution to volume, per mole of formula units
-        V_p0 = V0*exp(VA)
+        V_p0 = S.Zero if V0 == S.Zero else V0 * exp(VA)
 
         # magnetic contribution to volume, per mole of formula units
         G_mag = self.models.get('mag')
-        V_mag = G_mag.diff(v.P)
+        if G_mag is not None and G_mag != S.Zero and v.P in G_mag.free_symbols:
+            V_mag = G_mag.diff(v.P)
+        else:
+            V_mag = S.Zero
 
         # molar volume is normalized to per mole of atoms
-        self.VM = self.molar_volume = (V_p0 + V_mag) / self._site_ratio_normalization
+        V_tot = V_p0 + V_mag
+        self.VM = self.molar_volume = S.Zero if V_tot == S.Zero else V_tot / self._site_ratio_normalization
         volume_energy = S.Zero
 
         if VK == 0:
-            volume_energy = V_p0*(v.P-101325)
+            volume_energy = S.Zero if V_p0 == S.Zero else V_p0 * (v.P - 101325)
         else:
             warnings.warn(
                     f"The database for \"{self.phase_name}\" contains a term for the isothermal compressibility"

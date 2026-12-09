@@ -4,7 +4,7 @@ from collections import OrderedDict
 from functools import partial
 from symengine import log, S, Symbol
 from tinydb import where
-from pycalphad.model import _MAX_PARAM_NESTING
+from pycalphad.model import _MAX_PARAM_NESTING, _uses_parameter_index
 import pycalphad.variables as v
 from pycalphad.core.utils import unpack_species, wrap_symbol
 from pycalphad import Model
@@ -188,12 +188,17 @@ class ModelMQMQA(Model):
         return True
 
     def _zeta_ik(self, i, k):
-        pair_query = (
-            (where("phase_name") == self.phase_name) & \
-            (where("parameter_type") == "MQMG") & \
-            (where("constituent_array").test(lambda x: x == ((i,), (k,))))
-        )
-        params = list(self._dbe._parameters.search(pair_query))
+        ca = ((i,), (k,))
+        if _uses_parameter_index(self._dbe):
+            params = [p for p in self._dbe._get_phase_parameters(self.phase_name, "MQMG")
+                      if p["constituent_array"] == ca]
+        else:
+            pair_query = (
+                (where("phase_name") == self.phase_name) &
+                (where("parameter_type") == "MQMG") &
+                (where("constituent_array").test(lambda x: x == ca))
+            )
+            params = list(self._dbe._parameters.search(pair_query))
         assert len(params) == 1, f"Expected exactly one pair parameter for ({i, k}), got {len(params)}: {params}"
         param = params[0]
         return param["zeta"]
@@ -496,18 +501,23 @@ class ModelMQMQA(Model):
         # the values) _must_ obey this canonical sorted order.
         A, B = sorted((A, B))
         X, Y = sorted((X, Y))
-        Zs = dbe._parameters.search(
-            (where("phase_name") == self.phase_name) & \
-            (where("parameter_type") == "MQMZ") & \
-            (where("constituent_array").test(lambda x: x == ((A, B), (X, Y))))
-        )
+        ca = ((A, B), (X, Y))
+        if _uses_parameter_index(dbe):
+            Zs = [p for p in dbe._get_phase_parameters(self.phase_name, "MQMZ")
+                  if p["constituent_array"] == ca]
+        else:
+            Zs = dbe._parameters.search(
+                (where("phase_name") == self.phase_name) &
+                (where("parameter_type") == "MQMZ") &
+                (where("constituent_array").test(lambda x: x == ca))
+            )
         if len(Zs) == 0:
             return self._calc_Z(dbe, species, A, B, X, Y)
         elif len(Zs) == 1:
             sp_idx = [A, B, X, Y].index(species)
             return Zs[0]["coordinations"][sp_idx]
         else:
-            raise ValueError(f"Expected exactly one Z for {species} of {((A, B), (X, Y))}, got {len(Zs)}")
+            raise ValueError(f"Expected exactly one Z for {species} of {ca}, got {len(Zs)}")
 
     def get_internal_constraints(self):
         constraints = []
@@ -562,12 +572,16 @@ class ModelMQMQA(Model):
         """
         Returns energies contributed by pairs.
         """
-        pair_query = (
-            (where("phase_name") == self.phase_name) & \
-            (where("parameter_type") == "MQMG") & \
-            (where("constituent_array").test(self._pair_test))
-        )
-        params = dbe._parameters.search(pair_query)
+        if _uses_parameter_index(dbe):
+            params = [p for p in dbe._get_phase_parameters(self.phase_name, "MQMG")
+                      if self._pair_test(p["constituent_array"])]
+        else:
+            pair_query = (
+                (where("phase_name") == self.phase_name) &
+                (where("parameter_type") == "MQMG") &
+                (where("constituent_array").test(self._pair_test))
+            )
+            params = dbe._parameters.search(pair_query)
         terms = S.Zero
         for param in params:
             a = i = param["constituent_array"][0][0]
@@ -616,11 +630,15 @@ class ModelMQMQA(Model):
         return Sid * v.T * v.R
 
     def excess_mixing_energy(self, dbe):
-        params = dbe._parameters.search(
-            (where("phase_name") == self.phase_name) &
-            (where("parameter_type") == "MQMX") &
-            (where("constituent_array").test(self._array_validity))
-        )
+        if _uses_parameter_index(dbe):
+            params = [p for p in dbe._get_phase_parameters(self.phase_name, "MQMX")
+                      if self._array_validity(p["constituent_array"])]
+        else:
+            params = dbe._parameters.search(
+                (where("phase_name") == self.phase_name) &
+                (where("parameter_type") == "MQMX") &
+                (where("constituent_array").test(self._array_validity))
+            )
 
         cations = self.cations
         anions = self.anions

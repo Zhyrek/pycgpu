@@ -6,6 +6,42 @@ from typing import Any, Literal, NamedTuple, Optional, TypedDict
 from io import StringIO
 from tinydb import TinyDB
 from tinydb.storages import MemoryStorage
+
+
+class _IndexedMemoryStorage(MemoryStorage):
+    """In-memory TinyDB storage that also keeps the parameters grouped by phase and type.
+
+    TinyDB evaluates a query against every parameter in the database, which dominates
+    building a Model for large databases. The grouping is rebuilt lazily after any write,
+    and each group keeps the database (document id) order, which is the order TinyDB's
+    ``search`` returns, so Models are built from the same parameters in the same order.
+    """
+    def __init__(self):
+        super().__init__()
+        self._version = 0
+        self._index = None
+        self._index_version = -1
+
+    def write(self, data):
+        self._version += 1
+        super().write(data)
+
+    def get_indices(self, table):
+        "Return ({phase: {type: [params]}}, {phase: [params]}) for the current contents of ``table``."
+        version = self._version
+        index = self._index
+        if index is None or self._index_version != version:
+            by_type, by_phase = {}, {}
+            for param in table.all():
+                phase_name = param.get('phase_name')
+                by_phase.setdefault(phase_name, []).append(param)
+                by_type.setdefault(phase_name, {}).setdefault(param.get('parameter_type'), []).append(param)
+            index = (by_type, by_phase)
+            # A write during the rebuild bumps the version, so a stale index is never marked current
+            self._index, self._index_version = index, version
+        return index
+
+
 from datetime import datetime
 from collections import namedtuple
 import os
@@ -102,7 +138,7 @@ class Database(object): #pylint: disable=R0902
             obj.phases = {}
             obj.refstates = {}
             obj._structure_dict = {} # System-local phase names to global IDs
-            obj._parameters = TinyDB(storage=MemoryStorage)
+            obj._parameters = TinyDB(storage=_IndexedMemoryStorage)
             obj._parameter_queue = []
             obj.symbols = {}
             obj.references = {}
@@ -152,7 +188,7 @@ class Database(object): #pylint: disable=R0902
     def __setstate__(self, state):
         for key, value in state.items():
             if key == '_parameters':
-                self._parameters = TinyDB(storage=MemoryStorage)
+                self._parameters = TinyDB(storage=_IndexedMemoryStorage)
                 self._parameters.insert_multiple(value)
             else:
                 setattr(self, key, value)
@@ -162,7 +198,7 @@ class Database(object): #pylint: disable=R0902
         memo[id(self)] = copy
         for key, value in self.__dict__.items():
             if key == '_parameters':
-                copy._parameters = TinyDB(storage=MemoryStorage)
+                copy._parameters = TinyDB(storage=_IndexedMemoryStorage)
                 copy._parameters.insert_multiple(value.all())
             else:
                 setattr(copy, key, value)
@@ -500,6 +536,34 @@ class Database(object): #pylint: disable=R0902
         >>>> db.search(where('eid') == eid)
         """
         return self._parameters.search(query)
+
+    def _uses_parameter_index(self):
+        "True if parameter searches can use the per-phase index (not with a custom search or storage)."
+        return (getattr(self.search, '__func__', None) is Database.search and
+                isinstance(self._parameters.storage, _IndexedMemoryStorage))
+
+    def _get_phase_parameters(self, phase_name, param_type=None):
+        """Parameters of ``phase_name`` in database order, of ``param_type``, or as {type: [params]} if None.
+
+        Only valid if ``_uses_parameter_index()``. The returned containers are shared; do not modify them.
+        """
+        by_type, _ = self._parameters.storage.get_indices(self._parameters)
+        type_dict = by_type.get(phase_name, {})
+        if param_type is None:
+            return type_dict
+        return type_dict.get(param_type, ())
+
+    def _get_phase_parameters_by_types(self, phase_name, param_types):
+        "Parameters of ``phase_name`` with a type in ``param_types``, in database order (see _get_phase_parameters)."
+        by_type, by_phase = self._parameters.storage.get_indices(self._parameters)
+        type_dict = by_type.get(phase_name, {})
+        present = [pt for pt in param_types if pt in type_dict]
+        if not present:
+            return ()
+        if len(present) == 1:
+            return type_dict[present[0]]
+        present = set(present)
+        return [p for p in by_phase[phase_name] if p.get('parameter_type') in present]
 
     def process_parameter_queue(self):
         """

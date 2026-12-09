@@ -161,7 +161,8 @@ class StepStrategy(MapStrategy):
             # If new conditions are within limits, then add the new point
             if not_at_axis_lims:
                 new_conds[av] += new_delta * axis_dir.value
-                _log.info(f"Force adding starting point with conditions {new_conds}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Force adding starting point with conditions {new_conds}")
                 success = self.add_nodes_from_conditions(new_conds, axis_dir, True)
                 if success:
                     return

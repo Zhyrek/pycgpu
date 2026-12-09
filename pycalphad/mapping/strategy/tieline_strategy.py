@@ -58,7 +58,8 @@ def _sort_point_potential_axis(point: Point, axis_vars: list[v.StateVariable], n
     Given a point with 2 free phases when mapping with a potential axis, get derivative at both
     composition sets to test which CS to fix and which direction to start
     """
-    _log.info(f"Sorting point {point.fixed_phases}, {point.free_phases}, {point.global_conditions}")
+    if _log.isEnabledFor(logging.INFO):
+        _log.info(f"Sorting point {point.fixed_phases}, {point.free_phases}, {point.global_conditions}")
 
     # Sort axis by state variables first
     # This shouldn't be necessary since dT/dX return np.nan, which we replace to np.inf for getting the optimal direction
@@ -91,7 +92,8 @@ def _sort_point_potential_axis(point: Point, axis_vars: list[v.StateVariable], n
     best_der = np.inf
     for i in range(len(options_tests)):
         if options_tests[i][0] > 1:
-            _log.info(f"Option: Axis var {options_tests[i][2]}, derivative {options_tests[i][0]}, point {options_tests[i][1].fixed_phases}, {options_tests[i][1].free_phases}")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"Option: Axis var {options_tests[i][2]}, derivative {options_tests[i][0]}, point {options_tests[i][1].fixed_phases}, {options_tests[i][1].free_phases}")
             if options_tests[i][0] <= best_der:
                 best_index = i
                 best_der = options_tests[i][0]
@@ -154,7 +156,8 @@ def _sort_point_composition_axes(point: Point, axis_vars: list[v.StateVariable])
     NOTE: unlike the potential axis version of this function, normal is defined from the tieline
           rather than the axis variables
     """
-    _log.info(f"Sorting point {point.fixed_phases}, {point.free_phases}, {point.global_conditions}")
+    if _log.isEnabledFor(logging.INFO):
+        _log.info(f"Sorting point {point.fixed_phases}, {point.free_phases}, {point.global_conditions}")
 
     # Free all phases in point, we will fix the phase at the end
     free_point = map_utils._generate_point_with_free_cs(point)
@@ -162,7 +165,8 @@ def _sort_point_composition_axes(point: Point, axis_vars: list[v.StateVariable])
     # Get normal and axis variable to step in (this will be along the maximum of the normal vector)
     normal = _get_norm(free_point, axis_vars)
     av = axis_vars[np.argmax(np.abs(normal))]
-    _log.info(f"Point {point.fixed_phases}, {point.free_phases} with normal {normal}. Testing derivative in {av}")
+    if _log.isEnabledFor(logging.INFO):
+        _log.info(f"Point {point.fixed_phases}, {point.free_phases} with normal {normal}. Testing derivative in {av}")
 
     # This is here to have derivative with respect to the axis variable to follow the direction of the normal
     #  NOTE: the derivative we compute is not the directional derivative with respect to the normal
@@ -193,7 +197,8 @@ def _sort_point_composition_axes(point: Point, axis_vars: list[v.StateVariable])
     best_index = -1
     best_der = -1
     for i in range(len(options_tests)):
-        _log.info(f"Option: Axis var {options_tests[i][2]}, derivative {options_tests[i][0]}, point {options_tests[i][1].fixed_phases}, {options_tests[i][1].free_phases}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Option: Axis var {options_tests[i][2]}, derivative {options_tests[i][0]}, point {options_tests[i][1].fixed_phases}, {options_tests[i][1].free_phases}")
         if abs(options_tests[i][0]) > best_der:
             best_index = i
             best_der = abs(options_tests[i][0])
@@ -321,7 +326,8 @@ class TielineStrategy(MapStrategy):
                     if not any(node == other for other in step_nodes):
                         step_nodes.append(node)
             for node in step_nodes:
-                _log.info(f"Adding node {node.fixed_phases}, {node.free_phases}, {node.global_conditions}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Adding node {node.fixed_phases}, {node.free_phases}, {node.global_conditions}")
                 node.axis_var = None
                 node.axis_direction = Direction.POSITIVE
                 node.exit_hint = ExitHint.POINT_IS_EXIT
@@ -355,7 +361,8 @@ class TielineStrategy(MapStrategy):
                         prev_comps = comps
 
                     for new_point in segment_points:
-                        _log.info(f"Adding point {new_point.fixed_phases}, {new_point.free_phases}, {new_point.global_conditions}")
+                        if _log.isEnabledFor(logging.INFO):
+                            _log.info(f"Adding point {new_point.fixed_phases}, {new_point.free_phases}, {new_point.global_conditions}")
                         node = self._create_node_from_point(new_point, None, None, Direction.POSITIVE, ExitHint.POINT_IS_EXIT)
                         self.node_queue.add_node(node, True)
 
@@ -380,7 +387,8 @@ class TielineStrategy(MapStrategy):
                     if self.all_vars[-1] in new_point.global_conditions:
                         del new_point.global_conditions[self.all_vars[-1]]
                         new_point.global_conditions[self.axis_vars[0]] = new_point.get_property(self.axis_vars[0])
-                    _log.info(f"Adding node {new_point.fixed_phases}, {new_point.free_phases}, {new_point.global_conditions}")
+                    if _log.isEnabledFor(logging.INFO):
+                        _log.info(f"Adding node {new_point.fixed_phases}, {new_point.free_phases}, {new_point.global_conditions}")
 
                     # New point will be make with all composition sets as free, since we set
                     # which CS to fix when finding an exit
@@ -427,7 +435,8 @@ class TielineStrategy(MapStrategy):
             candidate_point = Point.with_copy(new_conds, node.chemical_potentials, [], [cs_1, cs_2])
 
             if not node.has_point_been_encountered(candidate_point, False):
-                _log.info(f"Found candidate exit: {candidate_point.fixed_phases}, {candidate_point.free_phases}, {candidate_point.global_conditions}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Found candidate exit: {candidate_point.fixed_phases}, {candidate_point.free_phases}, {candidate_point.global_conditions}")
                 exits.append(candidate_point)
                 # This function is only responsible for finding exit points
                 # The _determine_start_direction will take the point and find the direction and axis variable
@@ -444,7 +453,8 @@ class TielineStrategy(MapStrategy):
         for node in self.node_queue.nodes:
             key = self._tieline_key(node)
             if any(other_dir == node.axis_direction and _same_tieline(key, other_key) for other_dir, other_key in kept_keys):
-                _log.info(f"Dropping duplicate starting point {node.stable_phases}, {node.global_conditions}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Dropping duplicate starting point {node.stable_phases}, {node.global_conditions}")
                 continue
             kept.append(node)
             kept_keys.append((node.axis_direction, key))
@@ -484,7 +494,8 @@ class TielineStrategy(MapStrategy):
                             break
                         j += step
                     if distances[j] > distance_tol:
-                        _log.info(f"Point {exit_point.stable_phases}, {exit_point.global_conditions} is already mapped by zpf line {zpf_line.stable_phases} along {axis_var}, {direction}. Skipping.")
+                        if _log.isEnabledFor(logging.INFO):
+                            _log.info(f"Point {exit_point.stable_phases}, {exit_point.global_conditions} is already mapped by zpf line {zpf_line.stable_phases} along {axis_var}, {direction}. Skipping.")
                         return True
         return False
 
@@ -515,7 +526,8 @@ class TielineStrategy(MapStrategy):
             dir_results = self._test_direction(exit_point, axis_var, d)
             if dir_results is not None:
                 av_delta, other_av_delta = dir_results
-                _log.info(f"Found direction: {axis_var, d, av_delta} for point {exit_point.fixed_phases}, {exit_point.free_phases}, {exit_point.global_conditions}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Found direction: {axis_var, d, av_delta} for point {exit_point.fixed_phases}, {exit_point.free_phases}, {exit_point.global_conditions}")
                 return exit_point, axis_var, d, av_delta
 
         return None
@@ -553,7 +565,8 @@ class TielineStrategy(MapStrategy):
             dir_results = self._test_direction(exit_point, axis_var, d)
             if dir_results is not None:
                 av_delta, other_av_delta = dir_results
-                _log.info(f"Found direction: {axis_var, d, av_delta} for point {exit_point.fixed_phases}, {exit_point.free_phases}, {exit_point.global_conditions}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Found direction: {axis_var, d, av_delta} for point {exit_point.fixed_phases}, {exit_point.free_phases}, {exit_point.global_conditions}")
                 return exit_point, axis_var, d, av_delta
 
         self._add_starting_point_at_new_condition(exit_point, normal, Direction.POSITIVE if norm_delta_dot > 0 else Direction.NEGATIVE)
@@ -575,12 +588,14 @@ class TielineStrategy(MapStrategy):
         for av, norm_dir in zip(self.axis_vars, normal):
             copy_conds[av] += 1e-3*norm_dir*direction.value
 
-        _log.info(f"Attemping to add point at {copy_conds}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Attemping to add point at {copy_conds}")
         new_point = point_from_equilibrium(self.dbf, self.components, self.phases, copy_conds, models=self.models, phase_record_factory=self.phase_records)
         if new_point is not None:
             # If new point is an invariant, then we add it as a starting point (point is added as a parent to prevent repeated exit calculations)
             # If new point is 2 phase, then we add it as a starting point the node being the exit
-            _log.info(f"Adding starting point: {new_point.stable_phases}")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"Adding starting point: {new_point.stable_phases}")
             success = False
             if len(new_point.stable_composition_sets) == 3:
                 new_node = self._create_node_from_point(new_point, point, None, None)

@@ -27,6 +27,24 @@ class SolverBase(object):
 
 
 class Solver(SolverBase):
+    """
+    The default solver.
+
+    Parameters
+    ----------
+    verbose : bool
+        Print details of each solve.
+    remove_metastable : bool
+        Remove composition sets that are not stable from the solution.
+    **options
+        max_iterations : int
+            Maximum number of iterations of the minimizer (default 1000).
+        debugging_output : bool
+            Print the minimizer's internal state at every iteration.
+        num_threads : int
+            Number of threads that solve the points of a calculation concurrently (default 1).
+            The results are the same as with one thread.
+    """
     def __init__(self, verbose=False, remove_metastable=True, **options):
         self.verbose = verbose
         self.remove_metastable = remove_metastable
@@ -36,6 +54,112 @@ class Solver(SolverBase):
     def get_system_spec(self, composition_sets, conditions):
         """
         Create a SystemSpecification object for the specified conditions.
+
+        Parameters
+        ----------
+        composition_sets : List[pycalphad.core.composition_set.CompositionSet]
+            List of CompositionSet objects in the starting point. Modified in place.
+        conditions : OrderedDict[StateVariable, float]
+            Conditions to satisfy.
+
+        Returns
+        -------
+        SystemSpecification
+
+        """
+        plan = self._system_spec_plan(composition_sets, conditions)
+        if plan is None:
+            return self._build_system_spec(composition_sets, conditions)
+        (num_statevars, num_components, mole_fraction_rows, molar_masses, chempot_conditions,
+         fixed_chemical_potential_indices, free_chemical_potential_indices,
+         fixed_statevar_indices, free_statevar_indices) = plan
+        # The arithmetic below is the same as in _build_system_spec
+        chemical_potentials = np.zeros(num_components)
+        prescribed_mole_fraction_coefficients = []
+        prescribed_mole_fraction_rhs = []
+        for cond, is_mass_fraction, el_idx in mole_fraction_rows:
+            value = float(np.asarray(conditions[cond]).flat[0])
+            if not is_mass_fraction:
+                prescribed_mole_fraction_rhs.append(value)
+                coefs = np.zeros(num_components)
+                coefs[el_idx] = 1.0
+                prescribed_mole_fraction_coefficients.append(coefs)
+            else:
+                coef_vector = np.zeros(num_components)
+                coef_vector -= value
+                coef_vector[el_idx] += 1
+                coef_vector = np.multiply(coef_vector, molar_masses)
+                prescribed_mole_fraction_rhs.append(0.)
+                prescribed_mole_fraction_coefficients.append(coef_vector)
+        prescribed_mole_fraction_coefficients = np.array(prescribed_mole_fraction_coefficients).reshape(-1, num_components)
+        prescribed_mole_fraction_rhs = np.array(prescribed_mole_fraction_rhs)
+        prescribed_system_amount = conditions.get('N', 1.0)
+        for fixed_chempot_index, chempot_condition in chempot_conditions:
+            chemical_potentials[fixed_chempot_index] = conditions.get(chempot_condition)
+        fixed_stable_compset_indices = np.array([i for i, compset in enumerate(composition_sets) if compset.fixed], dtype=np.int32)
+        return SystemSpecification(num_statevars, num_components, prescribed_system_amount,
+                                   chemical_potentials, prescribed_mole_fraction_coefficients,
+                                   prescribed_mole_fraction_rhs,
+                                   free_chemical_potential_indices.copy(), free_statevar_indices.copy(),
+                                   fixed_chemical_potential_indices.copy(), fixed_statevar_indices.copy(),
+                                   fixed_stable_compset_indices,
+                                   debugging_output=self.options.get("debugging_output", False)
+                                   )
+
+    def _system_spec_plan(self, composition_sets, conditions):
+        """
+        The parts of get_system_spec that depend only on the kinds of conditions and on the system,
+        cached per Solver: during a calculation they are the same for every point. Returns None for
+        conditions that are not cached (phase-local conditions, linear combinations).
+        """
+        from pycalphad.variables import ChemicalPotential, MassFraction, MoleFraction, SiteFraction
+        phase_record = composition_sets[0].phase_record
+        try:
+            cache = self.__dict__.setdefault('_system_spec_plans', {})
+            key = (tuple(conditions.keys()), tuple(phase_record.nonvacant_elements),
+                   tuple(phase_record.state_variables), np.asarray(phase_record.molar_masses).tobytes())
+            return cache[key]
+        except KeyError:
+            pass
+        except (TypeError, AttributeError):
+            # unhashable condition keys, or no instance __dict__
+            return None
+        state_variables = phase_record.state_variables
+        nonvacant_elements = phase_record.nonvacant_elements
+        num_statevars = len(state_variables)
+        num_components = len(nonvacant_elements)
+        mole_fraction_rows = []
+        for cond in conditions.keys():
+            if getattr(cond, 'phase_name', None) is not None or isinstance(cond, SiteFraction) or \
+                    str(cond).startswith('LinComb_'):
+                plan = None
+                break
+            if isinstance(cond, MoleFraction):
+                mole_fraction_rows.append((cond, False, list(nonvacant_elements).index(str(cond)[2:])))
+            elif isinstance(cond, MassFraction):
+                mole_fraction_rows.append((cond, True, list(nonvacant_elements).index(str(cond)[2:])))
+        else:
+            fixed_chemical_potential_indices = np.array([nonvacant_elements.index(str(key)[3:]) for key in conditions.keys() if str(key).startswith('MU_')], dtype=np.int32)
+            free_chemical_potential_indices = np.array(sorted(set(range(num_components)) - set(fixed_chemical_potential_indices)), dtype=np.int32)
+            chempot_conditions = tuple((fixed_chempot_index, ChemicalPotential(nonvacant_elements[fixed_chempot_index]))
+                                       for fixed_chempot_index in fixed_chemical_potential_indices)
+            fixed_statevar_indices = []
+            for statevar_idx, statevar in enumerate(state_variables):
+                if str(statevar) in [str(k) for k in conditions.keys()]:
+                    fixed_statevar_indices.append(statevar_idx)
+            free_statevar_indices = np.array(sorted(set(range(num_statevars)) - set(fixed_statevar_indices)), dtype=np.int32)
+            fixed_statevar_indices = np.array(fixed_statevar_indices, dtype=np.int32)
+            plan = (num_statevars, num_components, tuple(mole_fraction_rows), np.array(phase_record.molar_masses),
+                    chempot_conditions, fixed_chemical_potential_indices, free_chemical_potential_indices,
+                    fixed_statevar_indices, free_statevar_indices)
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = plan
+        return plan
+
+    def _build_system_spec(self, composition_sets, conditions):
+        """
+        Create a SystemSpecification object for the specified conditions, without the cache of get_system_spec.
 
         Parameters
         ----------
@@ -140,11 +264,11 @@ class Solver(SolverBase):
     def _fix_state_variables_in_compsets(composition_sets, conditions):
         "Ensure state variables in each CompositionSet are set to the fixed value."
         str_state_variables = [str(k) for k in composition_sets[0].phase_record.state_variables]
+        assignments = [(str_state_variables.index(str(k)), v) for k, v in conditions.items()
+                       if str(k) in str_state_variables]
         for compset in composition_sets:
-            for k,v in conditions.items():
-                if str(k) in str_state_variables:
-                    statevar_idx = str_state_variables.index(str(k))
-                    compset.dof[statevar_idx] = v
+            for statevar_idx, v in assignments:
+                compset.dof[statevar_idx] = v
 
     def solve(self, composition_sets, conditions):
         """
@@ -183,12 +307,11 @@ class Solver(SolverBase):
 
         phase_amt = [compset.NP for compset in composition_sets]
 
-        x = composition_sets[0].dof
         state_variables = composition_sets[0].phase_record.state_variables
         num_statevars = len(state_variables)
-        for compset in composition_sets[1:]:
-            x = np.r_[x, compset.dof[num_statevars:]]
-        x = np.r_[x, phase_amt]
+        x = np.concatenate([np.asarray(composition_sets[0].dof)] +
+                           [np.asarray(compset.dof[num_statevars:]) for compset in composition_sets[1:]] +
+                           [np.asarray(phase_amt, dtype=float)])
         chemical_potentials = np.array(state.chemical_potentials)
 
         if self.verbose:

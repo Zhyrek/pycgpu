@@ -2,7 +2,7 @@ import numpy as np
 from pycalphad.core.errors import ConditionError
 from pycalphad.property_framework import as_property, as_quantity
 from pycalphad.property_framework.computed_property import LinearCombination
-from pycalphad.property_framework.units import Q_
+from pycalphad.property_framework.units import is_quantity, get_Q
 import pycalphad.variables as v
 from collections.abc import Iterable
 from typing import List, NamedTuple, Optional, TYPE_CHECKING
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 class ConditionsEntry(NamedTuple):
     prop: "ComputableProperty"
-    value: "Q_"
+    value: np.ndarray
 
 _default = object()
 
@@ -42,7 +42,7 @@ def unpack_condition(tup):
             return np.arange(tup[0], tup[1], tup[2], dtype=np.float64)
         else:
             raise ValueError('Condition tuple is length {}'.format(len(tup)))
-    elif isinstance(tup, Q_):
+    elif is_quantity(tup):
         return tup
     elif isinstance(tup, Iterable) and np.ndim(tup) != 0:
         return [float(x) for x in tup]
@@ -57,9 +57,7 @@ class Conditions:
 
     def __init__(self, wks: Optional["Workspace"]):
         self._wks = wks
-        self._conds = []
-        # Default to N=1
-        self.__setitem__(v.N, Q_(np.atleast_1d(1.0), 'mol'))
+        self._conds = [ConditionsEntry(prop=v.N, value=np.array([1.0], dtype=np.float64))]
 
     @classmethod
     def from_dict(cls, d):
@@ -70,9 +68,10 @@ class Conditions:
         return obj
     
     def _find_matching_index(self, prop: "ComputableProperty"):
+        prop_str = str(prop)
         for idx, (key, _) in enumerate(self._conds):
             # TODO: Use more sophisticated matching
-            if str(prop) == str(key):
+            if prop_str == str(key):
                 return idx
         return None
 
@@ -89,7 +88,9 @@ class Conditions:
         # Important to use the _key_ display_units, and not the entry.prop
         # This is because v.T['K'] == v.T['degC'], so conditions can be
         # stored and queried with distinct units
-        return entry.value.to(key.display_units).magnitude
+        if key.display_units == entry.prop.implementation_units:
+            return entry.value
+        return get_Q()(entry.value, entry.prop.implementation_units).to(key.display_units).magnitude
 
     def get(self, item, default=_default):
         try:
@@ -110,20 +111,36 @@ class Conditions:
         prop = as_property(item)
         if isinstance(prop, (v.MoleFraction, v.MassFraction, v.SiteFraction)):
             vals = unpack_condition(value)
-            if isinstance(vals, Q_):
+            if is_quantity(vals):
                 vals = vals.to(prop.implementation_units).magnitude
             # "Zero" composition is a common pattern. Do not warn for that case.
-            if np.any(np.logical_and(np.asarray(vals) < self.minimum_composition, np.asarray(vals) > 0)):
+            vals_arr = np.asarray(vals, dtype=np.float64)
+            if vals_arr.ndim == 0:
+                vals_arr = np.atleast_1d(vals_arr)
+            if np.any((vals_arr < self.minimum_composition) & (vals_arr > 0)):
                 warnings.warn(
                     f"Some specified compositions are below the minimum allowed composition of {self.minimum_composition}.")
-            value = [min(max(val, self.minimum_composition), 1-self.minimum_composition) for val in vals]
+            if len(vals_arr) == 0:
+                raise ConditionError('Condition cannot be zero-length array')
+            if prop.display_units == prop.implementation_units:
+                value = np.clip(vals_arr, self.minimum_composition, 1.0 - self.minimum_composition)
+            else:
+                clipped = np.clip(vals_arr, self.minimum_composition, 1.0 - self.minimum_composition)
+                value = np.atleast_1d(np.asarray(as_quantity(prop, clipped).to(prop.implementation_units).magnitude, dtype=np.float64))
         else:
-            value = unpack_condition(value)
-
-        if len(value) == 0:
-            raise ConditionError('Condition cannot be zero-length array')
-        
-        value = as_quantity(prop, value).to(prop.implementation_units)
+            raw = unpack_condition(value)
+            if is_quantity(raw):
+                mag = np.atleast_1d(np.asarray(raw.to(prop.implementation_units).magnitude, dtype=np.float64))
+                if len(mag) == 0:
+                    raise ConditionError('Condition cannot be zero-length array')
+                value = mag
+            else:
+                if len(raw) == 0:
+                    raise ConditionError('Condition cannot be zero-length array')
+                if prop.display_units == prop.implementation_units:
+                    value = np.atleast_1d(np.asarray(raw, dtype=np.float64))
+                else:
+                    value = np.atleast_1d(np.asarray(as_quantity(prop, raw).to(prop.implementation_units).magnitude, dtype=np.float64))
 
         if isinstance(prop, (v.MoleFraction, v.MassFraction, v.ChemicalPotential)) and prop.species not in self._wks.components:
             raise ConditionError('{} refers to non-existent component'.format(prop))
@@ -140,8 +157,8 @@ class Conditions:
         if isinstance(prop, v.SiteFraction) and prop not in self._wks.models[prop.phase_name].variables:
             raise ConditionError('{} refers to non-existent constituent'.format(prop))
 
-        if (prop == v.N) and np.any(value != Q_(1.0, 'mol')):
-            raise ConditionError('N!=1 is not yet supported, got N={}'.format(value))
+        if (prop == v.N) and np.any(value != 1.0):
+            raise ConditionError('N!=1 is not yet supported, got N={}'.format(get_Q()(value, prop.implementation_units)))
         
         entry = ConditionsEntry(prop=prop, value=value)
 
@@ -165,7 +182,11 @@ class Conditions:
 
     def values(self, units='display_units'):
         for key, value in self._conds:
-            yield value.to(getattr(key, units, '')).magnitude
+            target_units = getattr(key, units, '')
+            if target_units == key.implementation_units:
+                yield value
+            else:
+                yield get_Q()(value, key.implementation_units).to(target_units).magnitude
 
     def update(self, d):
         for key, value in d.items():
@@ -173,7 +194,11 @@ class Conditions:
 
     def items(self, units='display_units'):
         for key, value in self._conds:
-            yield key, value.to(getattr(key, units, '')).magnitude
+            target_units = getattr(key, units, '')
+            if target_units == key.implementation_units:
+                yield key, value
+            else:
+                yield key, get_Q()(value, key.implementation_units).to(target_units).magnitude
 
     def __len__(self):
         return len(self._conds)
@@ -183,9 +208,18 @@ class Conditions:
 
     def __str__(self):
         result = ""
+        Q = get_Q()
         with np.printoptions(threshold=10):
             for key, value in self._conds:
-                result += str(key) + "=" + str(value) + os.linesep
+                result += str(key) + "=" + str(Q(value, key.implementation_units)) + os.linesep
         return result
 
     __repr__ = __str__
+
+
+def __getattr__(name):
+    # Q_ used to be imported here; keep it importable without loading pint at import time
+    if name == 'Q_':
+        from pycalphad.property_framework.units import get_Q
+        return get_Q()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

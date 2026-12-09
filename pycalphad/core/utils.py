@@ -4,7 +4,7 @@ The utils module handles helper routines for equilibrium calculation.
 import pycalphad.variables as v
 from pycalphad.core.halton import halton
 from pycalphad.core.constants import MIN_SITE_FRACTION, ALLOWED_NET_CHARGE
-from pycalphad.property_framework.units import Q_
+from pycalphad.property_framework.units import is_quantity
 from symengine import Symbol
 import numpy as np
 import operator
@@ -92,7 +92,7 @@ def unpack_condition(tup):
             return np.arange(tup[0], tup[1], tup[2], dtype=np.float64)
         else:
             raise ValueError('Condition tuple is length {}'.format(len(tup)))
-    elif isinstance(tup, Q_):
+    elif is_quantity(tup):
         return tup
     elif isinstance(tup, Iterable) and np.ndim(tup) != 0:
         return [float(x) for x in tup]
@@ -227,11 +227,13 @@ def unpack_species(dbf, comps):
     # the user-specified pure elements
     species_dict = {s.name: s for s in dbf.species}
     possible_comps = {v.Species(species_dict.get(x, x)) for x in comps}
-    desired_active_pure_elements = [list(x.constituents.keys()) for x in possible_comps]
-    # Flatten nested list
-    desired_active_pure_elements = [el.upper() for constituents in desired_active_pure_elements for el in constituents]
-    eligible_species_from_database = {x for x in dbf.species if
-                                      set(x.constituents.keys()).issubset(desired_active_pure_elements)}
+    desired_active_pure_elements = {
+        el.upper() for x in possible_comps for el in x.constituents
+    }
+    eligible_species_from_database = {
+        x for x in dbf.species
+        if desired_active_pure_elements.issuperset(x.constituents)
+    }
     return eligible_species_from_database
 
 
@@ -281,20 +283,20 @@ def filter_phases(dbf, comps, candidate_phases=None):
     list
         Sorted list of phases that are valid for the Database and components
     """
-    def all_sublattices_active(comps, phase):
-        active_sublattices = [len(set(comps).intersection(subl)) > 0 for
-                              subl in phase.constituents]
-        return all(active_sublattices)
+    from pycalphad.core.cache import db_cache_get, db_cache_put
+    try:
+        cache_key = (frozenset(comps), None if candidate_phases is None else frozenset(candidate_phases))
+        cached = db_cache_get(dbf, 'filter_phases', cache_key)
+        if cached is not None:
+            return list(cached)
+    except TypeError:
+        cache_key = None
 
-    def has_any_nonvacant_constituents(comps, phase):
-        return any(spec.number_of_atoms > 0 for subl in phase.constituents for spec in set(comps).intersection(subl))
-
-    def can_charge_balance(comps, phase):
+    def can_charge_balance(active, phase):
         # A phase can change balance iff Q_min <= 0 <= Q_max where Q_min (Q_max)
         # is the most negative (positive) charged endmember.
         if phase.model_hints.get('ionic_liquid_2SL', False) or 'mqmqa' in phase.model_hints:
             return True # charge balance by construction
-        active = [set(comps).intersection(subl) for subl in phase.constituents]
         if all(spec.charge == 0 for subl in active for spec in subl):
             return True
         site_ratios = [float(ratio) for ratio in phase.sublattices[:len(active)]]
@@ -315,29 +317,45 @@ def filter_phases(dbf, comps, candidate_phases=None):
                     return True
         return False
 
-    if candidate_phases == None:
-        candidate_phases = dbf.phases.keys()
+    if candidate_phases is None:
+        candidate_phases_set = dbf.phases.keys()
     else:
-        candidate_phases = set(candidate_phases).intersection(dbf.phases.keys())
+        candidate_phases_set = set(candidate_phases).intersection(dbf.phases.keys())
     species = unpack_species(dbf, comps)
-    disordered_phases = [dbf.phases[phase].model_hints.get('disordered_phase') for phase in candidate_phases]
-    phases = [phase for phase in candidate_phases if
-                all_sublattices_active(species, dbf.phases[phase]) and
-                has_any_nonvacant_constituents(species, dbf.phases[phase]) and
-                can_charge_balance(species, dbf.phases[phase]) and
-                (phase not in disordered_phases or (phase in disordered_phases and
-                dbf.phases[phase].model_hints.get('ordered_phase') not in candidate_phases))]
+    dbf_phases = dbf.phases
+    disordered_phases = {dbf_phases[phase].model_hints.get('disordered_phase') for phase in candidate_phases_set}
+    phases = []
+    for phase_name in candidate_phases_set:
+        phase = dbf_phases[phase_name]
+        if phase_name in disordered_phases and phase.model_hints.get('ordered_phase') in candidate_phases_set:
+            continue
+        active = [species.intersection(subl) for subl in phase.constituents]
+        if not all(active):
+            continue
+        if not any(spec.number_of_atoms > 0 for subl in active for spec in subl):
+            continue
+        if not can_charge_balance(active, phase):
+            continue
+        phases.append(phase_name)
+
+    phases_set = set(phases)
+    comps_set = set(comps)
     # for all ordered phases, get components of ordered and disordered phase
-    ordered_disordered_phases = [(dbf.phases[phase].model_hints.get('ordered_phase'), dbf.phases[phase].model_hints.get('disordered_phase'))
-                                 for phase in candidate_phases if 'ordered_phase' in dbf.phases[phase].model_hints]
-    for pair in ordered_disordered_phases:
-        # if we selected the ordered phase, check that the order phase is not a superset of the disorder phase
-        if pair[0] in phases:
-            active_ord_comps = set.union(*[set(comps).intersection(subl) for subl in dbf.phases[pair[0]].constituents])
-            active_dis_comps = set.union(*[set(comps).intersection(subl) for subl in dbf.phases[pair[1]].constituents])
-            if len(active_ord_comps - active_dis_comps) > 0:
-                raise ValueError(f"{pair[0]} is a superset of {pair[1]} and cannot be constructed")
-    return sorted(phases)
+    for phase_name in candidate_phases_set:
+        hints = dbf_phases[phase_name].model_hints
+        if 'ordered_phase' in hints:
+            ord_p = hints.get('ordered_phase')
+            dis_p = hints.get('disordered_phase')
+            # if we selected the ordered phase, check that the order phase is not a superset of the disorder phase
+            if ord_p in phases_set:
+                active_ord_comps = set.union(*(comps_set.intersection(subl) for subl in dbf_phases[ord_p].constituents))
+                active_dis_comps = set.union(*(comps_set.intersection(subl) for subl in dbf_phases[dis_p].constituents))
+                if len(active_ord_comps - active_dis_comps) > 0:
+                    raise ValueError(f"{ord_p} is a superset of {dis_p} and cannot be constructed")
+    result = sorted(phases)
+    if cache_key is not None:
+        db_cache_put(dbf, 'filter_phases', cache_key, tuple(result))
+    return result
 
 
 def extract_parameters(parameters):
@@ -558,3 +576,11 @@ def generate_symmetric_group(configuration, symmetry):
             new_config.insert(fixed_idx, configuration[fixed_idx])
         symmetrically_distinct_configurations.add(tuple(new_config))
     return sorted(symmetrically_distinct_configurations, key=canonical_sort_key)
+
+
+def __getattr__(name):
+    # Q_ used to be imported here; keep it importable without loading pint at import time
+    if name == 'Q_':
+        from pycalphad.property_framework.units import get_Q
+        return get_Q()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

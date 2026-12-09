@@ -10,6 +10,11 @@ import numpy as np
 cimport numpy as np
 import pycalphad.variables as v
 import ctypes
+try:
+    # Functions compiled to machine code by LLVM keep no state between calls
+    from symengine.lib.symengine_wrapper import _LLVMLambdify as _ReentrantLambdify
+except ImportError:
+    _ReentrantLambdify = ()
 
 cdef class FastFunction:
     """``FastFunction`` provides a stable(-ish) interface that encapsulates SymEngine function pointers.
@@ -18,11 +23,16 @@ cdef class FastFunction:
         if func is None:
             self.f_ptr = NULL
             self.func_data = NULL
+            self.reentrant = True
             return
         if isinstance(func, FastFunction):
             func = func._objref
         # Preserve reference to object to prevent garbage collection
         self._objref = func
+        # SymEngine's interpreted (lambda) backend writes common subexpressions
+        # to the function object during a call, so it must not be called
+        # concurrently from several threads
+        self.reentrant = isinstance(func, _ReentrantLambdify)
         addr1, addr2 = func.as_ctypes()
         self.f_ptr = (<math_function_t*><size_t>ctypes.addressof(addr1))[0]
         self.func_data =  (<void**><size_t>ctypes.addressof(addr2))[0]
@@ -41,17 +51,24 @@ cdef class FastFunctionFactory:
         self._cache_ptr = <void**> self._cache.data
         self._cache_cur_idx = -1
 
+    cdef int _cache_insert(self, pair[string, string] cache_key, FastFunction func) except -1:
+        # Building func runs Python code, during which another thread may have added the same function
+        if self._cache_property_map.find(cache_key) != self._cache_property_map.end():
+            return 0
+        self._cache_cur_idx += 1
+        if self._cache_cur_idx > self._cache.shape[0]:
+            raise ValueError('Cache error')
+        self._cache[self._cache_cur_idx] = func
+        self._cache_property_map[cache_key] = self._cache_cur_idx
+        return 0
+
     cdef void* get_func(self, string property_name) except * nogil:
         cdef pair[string, string] cache_key = pair[string, string](string(<char*>'func'), property_name)
         cdef map[pair[string, string], int].iterator it
         it = self._cache_property_map.find(cache_key)
         if it == self._cache_property_map.end():
             with gil:
-                self._cache_cur_idx += 1
-                if self._cache_cur_idx > self._cache.shape[0]:
-                    raise ValueError('Cache error')
-                self._cache[self._cache_cur_idx] = FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=False, include_hess=False).func)
-                self._cache_property_map[cache_key] = self._cache_cur_idx
+                self._cache_insert(cache_key, FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=False, include_hess=False).func))
             it = self._cache_property_map.find(cache_key)
         return <void*>self._cache_ptr[deref(it).second]
 
@@ -61,11 +78,7 @@ cdef class FastFunctionFactory:
         it = self._cache_property_map.find(cache_key)
         if it == self._cache_property_map.end():
             with gil:
-                self._cache_cur_idx += 1
-                if self._cache_cur_idx > self._cache.shape[0]:
-                    raise ValueError('Cache error')
-                self._cache[self._cache_cur_idx] = FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=True, include_hess=False).grad)
-                self._cache_property_map[cache_key] = self._cache_cur_idx
+                self._cache_insert(cache_key, FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=True, include_hess=False).grad))
             it = self._cache_property_map.find(cache_key)
         return <void*>self._cache_ptr[deref(it).second]
 
@@ -75,11 +88,7 @@ cdef class FastFunctionFactory:
         it = self._cache_property_map.find(cache_key)
         if it == self._cache_property_map.end():
             with gil:
-                self._cache_cur_idx += 1
-                if self._cache_cur_idx > self._cache.shape[0]:
-                    raise ValueError('Cache error')
-                self._cache[self._cache_cur_idx] = FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=False, include_hess=True).hess)
-                self._cache_property_map[cache_key] = self._cache_cur_idx
+                self._cache_insert(cache_key, FastFunction(self.phase_record_factory.get_phase_property(self.phase_name, (<bytes>property_name).decode('utf-8'), include_grad=False, include_hess=True).hess))
             it = self._cache_property_map.find(cache_key)
         return <void*>self._cache_ptr[deref(it).second]
 
@@ -97,27 +106,27 @@ cdef class FastFunctionFactory:
 
     cpdef FastFunction get_mole_fraction_func(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).func)
+                                element_name, per_formula_unit=False, include_grad=False, include_hess=False).func)
 
     cpdef FastFunction get_mole_fraction_grad(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).grad)
+                                element_name, per_formula_unit=False, include_hess=False).grad)
 
     cpdef FastFunction get_mole_fraction_hess(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=False).hess)
+                                element_name, per_formula_unit=False, include_grad=False).hess)
 
     cpdef FastFunction get_mole_formula_func(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).func)
+                                element_name, per_formula_unit=True, include_grad=False, include_hess=False).func)
 
     cpdef FastFunction get_mole_formula_grad(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).grad)
+                                element_name, per_formula_unit=True, include_hess=False).grad)
 
     cpdef FastFunction get_mole_formula_hess(self, unicode element_name):
         return FastFunction(self.phase_record_factory.get_phase_formula_moles_element(self.phase_name,
-                                element_name, per_formula_unit=True).hess)
+                                element_name, per_formula_unit=True, include_grad=False).hess)
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
@@ -393,3 +402,114 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
         if self.parameters.shape[0] > 0:
             free(dof_concat)
 
+    def _formula_moles_are_linear(self):
+        """
+        True if the moles of every element per formula unit are linear in the degrees of freedom
+        (so their Hessians, which the solver would otherwise evaluate every iteration, are zero).
+        Not the case for, e.g., the ionic liquid model, whose site ratios depend on site fractions.
+        """
+        from pycalphad.model import Model
+        try:
+            mod = self.phase_record_factory.models[self.phase_name]
+            dof_symbols = set(self.state_variables) | set(mod.site_fractions)
+            if type(mod).moles is Model.moles:
+                # Model.moles(per_formula_unit=True) is a sum of site ratio * constant * site fraction terms
+                return all(dof_symbols.isdisjoint(getattr(site_ratio, 'free_symbols', ()))
+                           for site_ratio in mod.site_ratios)
+            for element_name in self.nonvacant_elements:
+                moles = mod.moles(element_name, per_formula_unit=True)
+                for symbol in dof_symbols:
+                    if not dof_symbols.isdisjoint(moles.diff(symbol).free_symbols):
+                        return False
+            return True
+        except Exception:
+            return False
+
+    cdef bint prepare_solver_functions(self) except -1:
+        """
+        Look up the functions the minimizer calls, so that the solver_* methods can be called without the GIL.
+        Returns True if all of them can be called concurrently from several threads.
+        """
+        cdef FastFunction obj, formulaobj, formulagrad, formulahess
+        cdef bint reentrant, moles_linear
+        cdef int el_idx
+        if self._solver_functions_ready:
+            return self._solver_functions_reentrant
+        obj = <FastFunction>self.function_factory.get_func(<char*>'GM')
+        formulaobj = <FastFunction>self.function_factory.get_func(<char*>'G')
+        formulagrad = <FastFunction>self.function_factory.get_grad(<char*>'G')
+        formulahess = <FastFunction>self.function_factory.get_hess(<char*>'G')
+        reentrant = (obj.reentrant and formulaobj.reentrant and formulagrad.reentrant and formulahess.reentrant and
+                     self._internal_cons_func.reentrant and self._internal_cons_jac.reentrant)
+        for el_idx in range(len(self.nonvacant_elements)):
+            reentrant = (reentrant and (<FastFunction>self._masses_ptr[el_idx]).reentrant and
+                         (<FastFunction>self._formulamoles_ptr[el_idx]).reentrant and
+                         (<FastFunction>self._formulamolegrads_ptr[el_idx]).reentrant and
+                         (<FastFunction>self._formulamolehessians_ptr[el_idx]).reentrant)
+        moles_linear = self._formula_moles_are_linear()
+        # Building functions runs Python code, during which another thread may have finished this
+        if not self._solver_functions_ready:
+            self._obj = obj
+            self._formulaobj = formulaobj
+            self._formulagrad = formulagrad
+            self._formulahess = formulahess
+            self._formula_moles_linear = moles_linear
+            self._solver_functions_reentrant = reentrant
+            self._solver_functions_ready = True
+        return self._solver_functions_reentrant
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    cdef void call_function(self, FastFunction func, double* out, double* dof) noexcept nogil:
+        """Call func with dof (num_statevars+phase_dof values), followed by the parameters."""
+        cdef int j
+        cdef int num_dof = self.num_statevars + self.phase_dof
+        cdef int num_params = self.parameters.shape[0]
+        cdef double stack_buf[64]
+        cdef double* dof_concat
+        if num_params == 0:
+            func.call(out, dof)
+            return
+        if num_dof + num_params <= 64:
+            dof_concat = stack_buf
+        else:
+            dof_concat = <double *> malloc((num_dof + num_params) * sizeof(double))
+        for j in range(num_dof):
+            dof_concat[j] = dof[j]
+        for j in range(num_params):
+            dof_concat[num_dof + j] = self.parameters[j]
+        func.call(out, dof_concat)
+        if dof_concat != stack_buf:
+            free(dof_concat)
+
+    # The solver_* methods require prepare_solver_functions() to have been called
+
+    cdef void solver_obj(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._obj, out, dof)
+
+    cdef void solver_formulaobj(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._formulaobj, out, dof)
+
+    cdef void solver_formulagrad(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._formulagrad, out, dof)
+
+    cdef void solver_formulahess(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._formulahess, out, dof)
+
+    cdef void solver_internal_cons_func(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._internal_cons_func, out, dof)
+
+    cdef void solver_internal_cons_jac(self, double* out, double* dof) noexcept nogil:
+        self.call_function(self._internal_cons_jac, out, dof)
+
+    cdef void solver_mass_obj(self, double* out, double* dof, int comp_idx) noexcept nogil:
+        self.call_function(<FastFunction>self._masses_ptr[comp_idx], out, dof)
+
+    cdef void solver_formulamole_obj(self, double* out, double* dof, int comp_idx) noexcept nogil:
+        self.call_function(<FastFunction>self._formulamoles_ptr[comp_idx], out, dof)
+
+    cdef void solver_formulamole_grad(self, double* out, double* dof, int comp_idx) noexcept nogil:
+        self.call_function(<FastFunction>self._formulamolegrads_ptr[comp_idx], out, dof)
+
+    cdef void solver_formulamole_hess(self, double* out, double* dof, int comp_idx) noexcept nogil:
+        self.call_function(<FastFunction>self._formulamolehessians_ptr[comp_idx], out, dof)

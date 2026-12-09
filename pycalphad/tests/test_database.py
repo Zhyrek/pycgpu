@@ -1242,3 +1242,63 @@ def test_database_maxlen_can_be_changed():
         dbf.to_string(fmt='tdb')
     roundtrip_dbf = Database.from_string(dbf.to_string(fmt='tdb', maxlen=200), fmt='tdb')
     assert roundtrip_dbf == dbf
+
+
+def _all_matching(dbf, phase_name, parameter_type):
+    return dbf._parameters.search((where('phase_name') == phase_name) & (where('parameter_type') == parameter_type))
+
+
+def test_parameter_index_matches_tinydb_search():
+    "The per-phase parameter index returns what a TinyDB search does, in the same order."
+    dbf = Database(str(files(pycalphad.tests.databases).joinpath("alcrni.tdb")))
+    assert dbf._uses_parameter_index()
+    for phase_name in dbf.phases:
+        for parameter_type in ('G', 'L', 'TC', 'BMAGN'):
+            assert list(dbf._get_phase_parameters(phase_name, parameter_type)) == _all_matching(dbf, phase_name, parameter_type)
+        both = dbf._parameters.search((where('phase_name') == phase_name) &
+                                      ((where('parameter_type') == 'G') | (where('parameter_type') == 'L')))
+        assert list(dbf._get_phase_parameters_by_types(phase_name, ('G', 'L'))) == both
+    assert dbf._get_phase_parameters('NOT_A_PHASE', 'G') == ()
+
+
+def test_parameter_index_follows_database_changes():
+    "Models see parameters added, changed or removed after the parameter index was built."
+    dbf = Database(str(files(pycalphad.tests.databases).joinpath("alcrni.tdb")))
+    gm = lambda: Model(dbf, ['CR', 'NI', 'VA'], 'LIQUID').GM
+    before = gm()
+    # add an interaction parameter
+    dbf.add_parameter('L', 'LIQUID', [['CR', 'NI']], 3, Symbol('T') * 7)
+    dbf.process_parameter_queue()
+    added = gm()
+    assert added != before
+    assert len(_all_matching(dbf, 'LIQUID', 'L')) == len(dbf._get_phase_parameters('LIQUID', 'L'))
+    # change it in place through TinyDB
+    dbf._parameters.update({'parameter': Symbol('T') * 11}, (where('phase_name') == 'LIQUID') & (where('parameter_order') == 3))
+    changed = gm()
+    assert changed != added
+    # remove it
+    dbf._parameters.remove((where('phase_name') == 'LIQUID') & (where('parameter_order') == 3))
+    assert gm() == before
+    # copies and pickles carry their own index
+    dbf.add_parameter('L', 'LIQUID', [['CR', 'NI']], 3, Symbol('T') * 7)
+    dbf.process_parameter_queue()
+    for other in (deepcopy(dbf), pickle.loads(pickle.dumps(dbf))):
+        assert other._uses_parameter_index()
+        assert Model(other, ['CR', 'NI', 'VA'], 'LIQUID').GM == added
+
+
+def test_parameter_index_not_used_with_custom_search():
+    "A Database whose search() is overridden keeps getting its own search results."
+    path = str(files(pycalphad.tests.databases).joinpath("alcrni.tdb"))
+    class FilteredDatabase(Database):
+        def search(self, query):
+            return [p for p in super().search(query) if p['parameter_type'] != 'L']
+    by_class = Database(path)
+    by_class.__class__ = FilteredDatabase
+    by_instance = Database(path)
+    by_instance.search = lambda query: [p for p in Database.search(by_instance, query) if p['parameter_type'] != 'L']
+    ref = Database(path)
+    ref._parameters.remove((where('phase_name') == 'LIQUID') & (where('parameter_type') == 'L'))
+    for dbf in (by_class, by_instance):
+        assert not dbf._uses_parameter_index()
+        assert Model(dbf, ['CR', 'NI', 'VA'], 'LIQUID').GM == Model(ref, ['CR', 'NI', 'VA'], 'LIQUID').GM

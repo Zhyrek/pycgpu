@@ -2,6 +2,7 @@
 The halton module allows the construction of multi-dimensional
 scrambled Halton sequences.
 """
+import threading
 import numpy as np
 from collections import OrderedDict, defaultdict
 
@@ -83,6 +84,14 @@ _scrambling_multipliers = OrderedDict(_scrambling_multipliers)
 _primes = list(_scrambling_multipliers.keys())
 
 
+# The sequence depends only on the arguments, and phases with the same sublattice sizes request the same
+# one (also on every calculate() call), so results are cached; each call returns its own copy.
+_HALTON_CACHE_BYTES = 32 * 1024 * 1024
+_halton_cache = OrderedDict()
+_halton_cache_bytes = 0
+_halton_cache_lock = threading.Lock()
+
+
 def halton(dim, nbpts, primes=None, scramble=True):
     """
     Generate a multi-dimensional Halton sequence.
@@ -101,6 +110,32 @@ def halton(dim, nbpts, primes=None, scramble=True):
     -------
     ndarray of shape (nbpts, dim)
     """
+    key = (int(dim), int(nbpts), None if primes is None else tuple(primes), bool(scramble))
+    with _halton_cache_lock:
+        cached = _halton_cache.get(key)
+        if cached is not None:
+            _halton_cache.move_to_end(key)
+            return cached.copy()
+    result = _halton(dim, nbpts, primes=primes, scramble=scramble)
+    _store_halton(key, result)
+    return result.copy()
+
+
+def _store_halton(key, result):
+    global _halton_cache_bytes
+    if result.nbytes > _HALTON_CACHE_BYTES // 4:
+        return
+    with _halton_cache_lock:
+        if key in _halton_cache:
+            return
+        _halton_cache[key] = result
+        _halton_cache_bytes += result.nbytes
+        while _halton_cache_bytes > _HALTON_CACHE_BYTES:
+            _, evicted = _halton_cache.popitem(last=False)
+            _halton_cache_bytes -= evicted.nbytes
+
+
+def _halton(dim, nbpts, primes=None, scramble=True):
     primes = _primes if primes is None else primes
     scrambler = _scrambling_multipliers if scramble else defaultdict(lambda: 1)
     if dim > len(primes):

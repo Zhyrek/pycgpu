@@ -90,7 +90,8 @@ def simple_check_change_in_phases(step_results: tuple[Point, list[CompositionSet
     num_different_phases = len(set(orig_cs).symmetric_difference(set(new_point.stable_composition_sets)))
 
     if num_different_phases != 0:
-        _log.info(f"Number of stable phases changed from {[cs.phase_record.phase_name for cs in orig_cs]} to {new_point.stable_phases}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Number of stable phases changed from {[cs.phase_record.phase_name for cs in orig_cs]} to {new_point.stable_phases}")
 
     return num_different_phases == 0
 
@@ -118,7 +119,8 @@ def simple_check_global_min(step_results: tuple[Point, list[CompositionSet]], **
     global_test_point = zeq.find_global_min_point(new_point, system_info, pdens, tol, num_candidates)
 
     if global_test_point is not None:
-        _log.info(f"Point is not global minimum. Current CS: {new_point.stable_phases}, new CS: {global_test_point.stable_phases}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Point is not global minimum. Current CS: {new_point.stable_phases}, new CS: {global_test_point.stable_phases}")
 
     return global_test_point is None
 
@@ -147,11 +149,13 @@ def check_valid_point(zpf_line: ZPFLine, step_results: tuple[Point, list[Composi
     delta_scale = kwargs.get("delta_scale", 0.5)
     min_delta_ratio = kwargs.get("min_delta_ratio", 0.1)
     if step_results is None:
-        _log.info(f"Invalid equilibrium result, reducing step size from {zpf_line.current_delta} -> {zpf_line.current_delta*delta_scale}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Invalid equilibrium result, reducing step size from {zpf_line.current_delta} -> {zpf_line.current_delta*delta_scale}")
 
         zpf_line.current_delta *= delta_scale
         if zpf_line.current_delta / axis_delta[zpf_line.axis_var] < min_delta_ratio:
-            _log.info(f"Step size has reached minimum {zpf_line.current_delta}/{axis_delta[zpf_line.axis_var]} = {min_delta_ratio}. Failing ZPF line")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"Step size has reached minimum {zpf_line.current_delta}/{axis_delta[zpf_line.axis_var]} = {min_delta_ratio}. Failing ZPF line")
 
             zpf_line.status = ZPFState.FAILED
             return None
@@ -199,7 +203,8 @@ def _check_axis_values_within_limit(new_point_vars: dict[v.StateVariable, float]
         offset = 1e-6
 
         if new_point_vars[av] < min(axis_lims[av]) - offset or new_point_vars[av] > max(axis_lims[av]) + offset:
-            _log.info(f"New point outside axis limits. {av} = {new_point_vars[av]}. Limits = {axis_lims[av]}")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"New point outside axis limits. {av} = {new_point_vars[av]}. Limits = {axis_lims[av]}")
             return False
     return True
 
@@ -232,7 +237,8 @@ def _check_axis_values_by_distance(prev_point_vars: dict[v.StateVariable, float]
     dist = np.amax(distances)
     if dist > dist_threshold:
         av = axis_vars[np.argmax(distances)]
-        _log.info(f"Axis variable moved more than threshold distance. {av} = {prev_point_vars[av]} -> {new_point_vars[av]}. Distance = {dist*normalize_factor[av]} > {dist_threshold}*{normalize_factor[av]}")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"Axis variable moved more than threshold distance. {av} = {prev_point_vars[av]} -> {new_point_vars[av]}. Distance = {dist*normalize_factor[av]} > {dist_threshold}*{normalize_factor[av]}")
 
     return dist < dist_threshold
 
@@ -343,7 +349,8 @@ def check_change_in_phases(zpf_line: ZPFLine, step_results: tuple[Point, list[Co
             check_axis = _check_axis_values_within_limit(new_node_vars, axis_data)
             check_dist =_check_axis_values_by_distance(new_point_vars, new_node_vars, axis_data, **kwargs)
             if check_axis and check_dist:
-                _log.info(f"New node found successfully. {new_node.global_conditions}, {new_node.fixed_phases}, {new_node.free_phases}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"New node found successfully. {new_node.global_conditions}, {new_node.fixed_phases}, {new_node.free_phases}")
                 zpf_line.status = ZPFState.NEW_NODE_FOUND
                 return new_node
 
@@ -398,7 +405,8 @@ def check_global_min(zpf_line: ZPFLine, step_results: tuple[Point, list[Composit
     if len(zpf_line.points) % global_check_interval == 0:
         global_test_point = zeq.find_global_min_point(new_point, system_info, pdens, tol, num_candidates)
         if global_test_point is not None:
-            _log.info(f"Global min detected. {new_point.stable_phases} -> {global_test_point.stable_phases}")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"Global min detected. {new_point.stable_phases} -> {global_test_point.stable_phases}")
             # By default, assumed the zpf failed. When we successfully find a new node, then we change this
             zpf_line.status = ZPFState.FAILED
 
@@ -416,7 +424,8 @@ def check_global_min(zpf_line: ZPFLine, step_results: tuple[Point, list[Composit
                 # check_dist = True
                 if check_axis and check_dist:
                     zpf_line.status = ZPFState.NEW_NODE_FOUND
-                    _log.info(f"New node found successfully. {new_node.global_conditions}, {new_node.fixed_phases}, {new_node.free_phases}")
+                    if _log.isEnabledFor(logging.INFO):
+                        _log.info(f"New node found successfully. {new_node.global_conditions}, {new_node.fixed_phases}, {new_node.free_phases}")
                     return new_node
 
             _log.info("New node could not be found. Failing ZPF line")
@@ -456,7 +465,8 @@ def check_similar_phase_composition(zpf_line: ZPFLine, step_results: tuple[Point
             same_phase = comp_sets[i].phase_record.phase_name == comp_sets[j].phase_record.phase_name
             if same_comp and same_phase:
                 zpf_line.status = ZPFState.REACHED_LIMIT
-                _log.info(f"Two composition sets have the same composition. Ending ZPF line. {comp_sets[i]} = {comp_sets[j]}")
+                if _log.isEnabledFor(logging.INFO):
+                    _log.info(f"Two composition sets have the same composition. Ending ZPF line. {comp_sets[i]} = {comp_sets[j]}")
                 return None
     return None
 
@@ -484,9 +494,11 @@ def check_degenerate_tieline(zpf_line: ZPFLine, step_results: tuple[Point, list[
         pinned = len(movement) == 0 or np.amax(movement) < 0.25 * step
         if pinned:
             zpf_line.status = ZPFState.REACHED_LIMIT
-            _log.info(f"All composition sets of {new_point.stable_phases} have the same composition (zero-width tie-line). Ending ZPF line.")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"All composition sets of {new_point.stable_phases} have the same composition (zero-width tie-line). Ending ZPF line.")
         else:
-            _log.info(f"Zero-width tie-line at {new_point.stable_phases} but composition is still advancing (crossing a congruent extremum). Continuing ZPF line.")
+            if _log.isEnabledFor(logging.INFO):
+                _log.info(f"Zero-width tie-line at {new_point.stable_phases} but composition is still advancing (crossing a congruent extremum). Continuing ZPF line.")
     return None
 
 def check_circular_loop(zpf_line: ZPFLine, step_results: tuple[Point, list[CompositionSet]], axis_data: Mapping, **kwargs):
@@ -529,7 +541,8 @@ def check_circular_loop(zpf_line: ZPFLine, step_results: tuple[Point, list[Compo
     dist_prev = np.sqrt(np.sum(vprev**2))
     # if distance to first point is smaller than to previous point, then stop zpf line
     if dist_first < dist_prev:
-        _log.info(f"ZPF line looped back near its first point (normalized distance to first {dist_first:.3g} < distance to previous {dist_prev:.3g}). Ending ZPF line.")
+        if _log.isEnabledFor(logging.INFO):
+            _log.info(f"ZPF line looped back near its first point (normalized distance to first {dist_first:.3g} < distance to previous {dist_prev:.3g}). Ending ZPF line.")
         zpf_line.status = ZPFState.REACHED_LIMIT
 
     return None

@@ -1,7 +1,9 @@
+from __future__ import annotations
 from dataclasses import dataclass
-from pint._typing import UnitLike
 import numpy.typing as npt
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+if TYPE_CHECKING:
+    from pint._typing import UnitLike
 try:
     from typing import Protocol, runtime_checkable
 except ImportError:

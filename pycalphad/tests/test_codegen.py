@@ -138,8 +138,12 @@ def test_equal_energies_from_different_databases_compile_identically(load_databa
     np.testing.assert_array_equal(out[0], out[1])
 
 
-def _count_lambdify(monkeypatch):
+def _count_lambdify(monkeypatch, disk_cache_off=True):
+    "Record the expressions passed to lambdify (by default with the on-disk cache off, as these tests count compiles)."
     import pycalphad.codegen.sympydiff_utils as su
+    from pycalphad.codegen import disk_cache
+    if disk_cache_off:
+        monkeypatch.delenv(disk_cache.ENV_VAR, raising=False)
     calls = []
     real_lambdify = su.lambdify
     def counting_lambdify(*args, **kwargs):
@@ -279,7 +283,7 @@ def test_disk_cache_round_trip(load_database, monkeypatch, tmp_path):
 
     monkeypatch.setenv(disk_cache.ENV_VAR, str(tmp_path))
     build_functions.cache_clear()
-    calls = _count_lambdify(monkeypatch)
+    calls = _count_lambdify(monkeypatch, disk_cache_off=False)
     first = evaluate(PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], {'LIQUID': mod}))
     n_compiled = len(calls)
     entries = sorted(tmp_path.glob('*/*.pkl'))

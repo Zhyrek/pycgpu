@@ -27,6 +27,24 @@ class SolverBase(object):
 
 
 class Solver(SolverBase):
+    """
+    The default solver.
+
+    Parameters
+    ----------
+    verbose : bool
+        Print details of each solve.
+    remove_metastable : bool
+        Remove composition sets that are not stable from the solution.
+    **options
+        max_iterations : int
+            Maximum number of iterations of the minimizer (default 1000).
+        debugging_output : bool
+            Print the minimizer's internal state at every iteration.
+        num_threads : int
+            Number of threads that solve the points of a calculation concurrently (default 1).
+            The results are the same as with one thread.
+    """
     def __init__(self, verbose=False, remove_metastable=True, **options):
         self.verbose = verbose
         self.remove_metastable = remove_metastable

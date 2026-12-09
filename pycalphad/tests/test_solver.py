@@ -176,3 +176,32 @@ def test_deferred_composition_set_update_matches_per_iteration_update(load_datab
         assert (a.NP, a.energy) == (b.NP, b.energy)
         np.testing.assert_array_equal(np.asarray(a.dof), np.asarray(b.dof))
         np.testing.assert_array_equal(np.asarray(a.X), np.asarray(b.X))
+
+
+@select_database("alcrni.tdb")
+def test_solver_threads_give_identical_results(load_database):
+    "Solving the points of a calculation in several threads (opt-in) gives the same results as one thread"
+    dbf = load_database()
+    conds = {v.T: [1000, 1300, 1600], v.P: 101325, v.N: 1,
+             v.X('AL'): np.linspace(0.02, 0.4, 7), v.X('CR'): np.linspace(0.02, 0.4, 7)}
+    serial = _results(equilibrium(dbf, ALCRNI_COMPS, list(dbf.phases), conds, solver=Solver()))
+    threaded = _results(equilibrium(dbf, ALCRNI_COMPS, list(dbf.phases), conds, solver=Solver(num_threads=4)))
+    _assert_identical(serial, threaded)
+    # points skipped because sum(X) > 1 are among them
+    assert np.any(np.isnan(serial['GM'])) and np.any(np.isfinite(serial['GM']))
+
+
+class _FailingSolver(Solver):
+    def solve(self, composition_sets, conditions):
+        if float(conditions[v.X('AL')]) > 0.2:
+            raise RuntimeError('solver failure')
+        return super().solve(composition_sets, conditions)
+
+
+@select_database("alcrni.tdb")
+def test_solver_threads_propagate_errors(load_database):
+    "An error while solving a point in a worker thread is raised to the caller"
+    dbf = load_database()
+    conds = {v.T: 1300, v.P: 101325, v.N: 1, v.X('AL'): np.linspace(0.02, 0.3, 10), v.X('CR'): 0.1}
+    with pytest.raises(RuntimeError, match='solver failure'):
+        equilibrium(dbf, ALCRNI_COMPS, list(dbf.phases), conds, solver=_FailingSolver(num_threads=3))

@@ -158,7 +158,7 @@ def test_global_min_grid_threads_bit_identical(load_database, monkeypatch, n_thr
 
 @select_database("alcrni.tdb")
 def test_global_min_grid_non_reentrant_backend_falls_back(load_database, monkeypatch):
-    "Functions not known to be reentrant are evaluated serially (same values)"
+    "Functions not known to be reentrant are evaluated serially, in the calling thread (same values)"
     dbf = load_database()
     si = _system_info(dbf, ALCRNI_COMPS, sorted(dbf.phases))
     monkeypatch.setenv("PYCALPHAD_MAPPING_THREADS", "4")
@@ -169,7 +169,9 @@ def test_global_min_grid_non_reentrant_backend_falls_back(load_database, monkeyp
     grid._gm_cache.clear()
     grid._gm_funcs = None
     monkeypatch.setattr(gmc, "_is_reentrant", lambda f: False)
-    monkeypatch.setattr(gmc, "eval_rows", None)  # must not be used
+    def no_pool(n):
+        raise AssertionError("non-reentrant functions must not be called from worker threads")
+    monkeypatch.setattr(gmc, "_get_pool", no_pool)
     _, serial = grid.evaluate(sv, tuple(sv))
     np.testing.assert_array_equal(threaded, serial)
 

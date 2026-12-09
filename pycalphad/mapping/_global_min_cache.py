@@ -229,14 +229,12 @@ class _GlobalMinGrid:
 
             gm = np.zeros(self.n_total, dtype=np.float64)
             x_out = self.all_X.copy() if self.any_x_depends_on_sv else self.all_X
-            num_sv = self.num_sv
             num_comp = self.num_components
-            for entry in self.entries:
-                entry.dof[:, :num_sv] = sv_vals
-            self._eval_gm_locked(gm)
+            self._eval_gm_locked(gm, sv_vals)
             for entry in self.entries:
                 if entry.x_depends_on_sv:
                     dof = entry.dof
+                    dof[:, :self.num_sv] = sv_vals
                     phase_x_f = np.zeros((entry.n_pts, num_comp), dtype=np.float64, order="F")
                     for el_idx in range(num_comp):
                         entry.pr.mass_obj_2d(phase_x_f[:, el_idx], dof, el_idx)
@@ -248,41 +246,43 @@ class _GlobalMinGrid:
                     self._gm_cache.popitem(last=False)
             return x_out, gm
 
-    def _eval_gm_locked(self, gm):
-        """gm[entry rows] = GM of every grid point (state variables already set in entry.dof)."""
+    def _eval_gm_locked(self, gm, sv_vals):
+        """gm[entry rows] = GM of every grid point at the state variables sv_vals.
+
+        Each point is the same compiled-function call on the same input row as
+        PhaseRecord.prop_2d makes; rows are split over worker threads when the
+        function is reentrant.
+        """
+        if self._gm_funcs is None:
+            self._gm_funcs = [gm_function(entry.pr) for entry in self.entries]
         n_threads = _num_threads()
-        if n_threads > 1 and self.n_total >= 2 * _MIN_ROWS_PER_TASK:
-            if self._gm_funcs is None:
-                funcs = []
-                for entry in self.entries:
-                    f = gm_function(entry.pr)
-                    funcs.append(f if (f is not None and _is_reentrant(f)) else None)
-                self._gm_funcs = funcs
-            # Row ranges of about equal size, a few per thread, never crossing phases
-            rows_per_task = max(_MIN_ROWS_PER_TASK, -(-self.n_total // (3 * n_threads)))
-            tasks = []
-            for entry, func in zip(self.entries, self._gm_funcs):
-                out = gm[entry.start:entry.end]
-                if func is None:
-                    entry.pr.prop_2d(out, entry.dof, b"GM")
-                    continue
+        threaded = n_threads > 1 and self.n_total >= 2 * _MIN_ROWS_PER_TASK
+        # Row ranges of about equal size, a few per thread, never crossing phases
+        rows_per_task = max(_MIN_ROWS_PER_TASK, -(-self.n_total // (3 * n_threads))) if threaded else self.n_total
+        sv_vals = np.ascontiguousarray(sv_vals, dtype=np.float64)
+        tasks = []
+        for entry, func in zip(self.entries, self._gm_funcs):
+            out = gm[entry.start:entry.end]
+            if func is None:  # parameters: prop_2d appends them to each row
+                entry.dof[:, :self.num_sv] = sv_vals
+                entry.pr.prop_2d(out, entry.dof, b"GM")
+            elif threaded and _is_reentrant(func):
                 for a in range(0, entry.n_pts, rows_per_task):
-                    tasks.append((func, out, entry.dof, a, min(a + rows_per_task, entry.n_pts)))
-            if len(tasks) > 1:
-                pool = _get_pool(n_threads)
-                futs = [pool.submit(eval_rows, *t) for t in tasks[1:]]
-                try:
-                    eval_rows(*tasks[0])  # the calling thread takes a share too
-                finally:
-                    # never return (and release the lock on the dof buffers) with work in flight
-                    wait(futs)
-                for fut in futs:
-                    fut.result()
-            elif tasks:
-                eval_rows(*tasks[0])
-            return
-        for entry in self.entries:
-            entry.pr.prop_2d(gm[entry.start:entry.end], entry.dof, b"GM")
+                    tasks.append((func, out, sv_vals, entry.pts, a, min(a + rows_per_task, entry.n_pts)))
+            else:
+                eval_rows(func, out, sv_vals, entry.pts, 0, entry.n_pts)
+        if len(tasks) > 1:
+            pool = _get_pool(n_threads)
+            futs = [pool.submit(eval_rows, *t) for t in tasks[1:]]
+            try:
+                eval_rows(*tasks[0])  # the calling thread takes a share too
+            finally:
+                # never return (and release the lock on this grid) with work in flight
+                wait(futs)
+            for fut in futs:
+                fut.result()
+        elif tasks:
+            eval_rows(*tasks[0])
 
     def select_candidates(self, dGs: np.ndarray, num_candidates: int):
         """Return [(entry, local_idx, sampled_dG)] for each unique phase among the top num_candidates samples.

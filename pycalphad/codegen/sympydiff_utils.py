@@ -29,6 +29,7 @@ functions or PhaseRecords. The following issues track this behavior:
 """
 from pycalphad.core.cache import cacheit, lru_cache
 from pycalphad.core.utils import wrap_symbol
+from pycalphad.codegen import disk_cache
 from symengine import Add, Basic, ComplexDouble, Piecewise, sympify, lambdify, I, zoo, oo, have_llvm
 from collections import namedtuple
 from threading import Lock
@@ -151,12 +152,22 @@ class _GraphFunctions:
         self._source = symengine_graph
         self._graph = None
         self._grad_graphs = None
+        self._digest = None
         self._compiled = {}
         self._lock = Lock()
 
-    def _exprs(self, kind):
+    def _canonical(self):
         if self._graph is None:
             self._graph = _canonical_real_graph(self._source)
+        return self._graph
+
+    def _source_digest(self):
+        if self._digest is None:
+            self._digest = disk_cache.expr_digest([self._canonical()])
+        return self._digest
+
+    def _exprs(self, kind):
+        self._canonical()
         if kind == 'func':
             return [self._graph]
         if self._grad_graphs is None:
@@ -169,11 +180,14 @@ class _GraphFunctions:
 
     def get(self, kind, options=None):
         "Compiled 'func', 'grad' or 'hess', built with the given lambdify options."
-        key = (kind, _lambdify_options_key(options)[1])
+        full_options, options_key = _lambdify_options_key(options)
+        key = (kind, options_key)
         with self._lock:
             out = self._compiled.get(key)
             if out is None:
-                out = self._compiled[key] = _compile(self.inp, self._exprs(kind), options)
+                out = self._compiled[key] = disk_cache.cached_compile(
+                    kind, self.inp, None if kind == 'func' else self.wrt, self._source_digest,
+                    full_options, options_key, lambda: _compile(self.inp, self._exprs(kind), options))
                 if all((k, self._DEFAULT) in self._compiled for k in ('func', 'grad', 'hess')):
                     self._graph = self._grad_graphs = None
         return out
@@ -307,11 +321,24 @@ def build_constraint_functions(variables, constraints, parameters=None, func_opt
     # complex values and pay the minor time penalty.
     inp = sympify(variables + parameters)
     graph = sympify([_canonical_real_graph(f) for f in constraints])
-    constraint_func = lambdify(inp, [graph], **_get_lambidfy_options(func_options))
+    digest = []
+    def source_digest():
+        if not digest:
+            digest.append(disk_cache.expr_digest([graph]))
+        return digest[0]
+    def cached(kind, kind_wrt, options, compile_func):
+        full_options, options_key = _lambdify_options_key(options)
+        return disk_cache.cached_compile(kind, inp, kind_wrt, source_digest, full_options, options_key, compile_func)
+    grad_graphs = []
+    def get_grad_graphs():
+        if not grad_graphs:
+            grad_graphs.extend(list(c.diff(w).xreplace({zoo: oo}) for w in wrt) for c in graph)
+        return grad_graphs
 
-    grad_graphs = list(list(c.diff(w).xreplace({zoo: oo}) for w in wrt) for c in graph)
-    jacobian_func = _compile(inp, grad_graphs, jac_options)
-
-    hess_graphs = [_hessian(c, wrt) for c in grad_graphs]
-    hessian_func = _compile(inp, hess_graphs, hess_options)
+    constraint_func = cached('cons_func', None, func_options,
+                             lambda: lambdify(inp, [graph], **_get_lambidfy_options(func_options)))
+    jacobian_func = cached('cons_jac', wrt, jac_options,
+                           lambda: _compile(inp, get_grad_graphs(), jac_options))
+    hessian_func = cached('cons_hess', wrt, hess_options,
+                          lambda: _compile(inp, [_hessian(c, wrt) for c in get_grad_graphs()], hess_options))
     return ConstraintFunctions(cons_func=constraint_func, cons_jac=jacobian_func, cons_hess=hessian_func)

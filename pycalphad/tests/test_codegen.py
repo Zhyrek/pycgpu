@@ -246,3 +246,84 @@ def test_phase_record_factory_moles_and_caches(load_database, monkeypatch):
     prf.get('LIQUID').obj(out1, point)
     loaded.get('LIQUID').obj(out2, point)
     np.testing.assert_array_equal(out1, out2)
+
+
+@select_database("alcrni.tdb")
+def test_disk_cache_round_trip(load_database, monkeypatch, tmp_path):
+    "With PYCALPHAD_CODEGEN_CACHE_DIR set, compiled functions are stored, loaded back unchanged, and keyed exactly."
+    from pycalphad.codegen import disk_cache
+    dbf = load_database()
+    comps = ['AL', 'CR', 'NI', 'VA']
+    mod = Model(dbf, comps, 'LIQUID')
+    point = np.array([1, 101325, 1500, 0.2, 0.3, 0.5])
+
+    def evaluate(prf):
+        out = []
+        for name in ('obj', 'formulaobj'):
+            o = np.zeros(1)
+            getattr(prf.get('LIQUID'), name)(o, point)
+            out.append(o)
+        g = np.zeros(6)
+        prf.get('LIQUID').formulagrad(g, point)
+        h = np.zeros((6, 6))
+        prf.get('LIQUID').formulahess(h, point)
+        c = np.zeros((1, 6))
+        prf.get('LIQUID').internal_cons_jac(c, point)
+        return out + [g, h, c]
+
+    # off by default: nothing is written
+    monkeypatch.delenv(disk_cache.ENV_VAR, raising=False)
+    build_functions.cache_clear()
+    reference = evaluate(PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], {'LIQUID': mod}))
+    assert not any(tmp_path.iterdir())
+
+    monkeypatch.setenv(disk_cache.ENV_VAR, str(tmp_path))
+    build_functions.cache_clear()
+    calls = _count_lambdify(monkeypatch)
+    first = evaluate(PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], {'LIQUID': mod}))
+    n_compiled = len(calls)
+    entries = sorted(tmp_path.glob('*/*.pkl'))
+    assert n_compiled > 0 and len(entries) > 0
+    # a new process (here: cleared in-memory caches and a new factory) loads everything instead of compiling
+    build_functions.cache_clear()
+    second = evaluate(PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], {'LIQUID': mod}))
+    assert len(calls) == n_compiled
+    for a, b, c in zip(reference, first, second):
+        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(a, c)
+    # a damaged entry is compiled again and replaced
+    for entry in entries:
+        entry.write_bytes(b'not a pickle')
+    build_functions.cache_clear()
+    third = evaluate(PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], {'LIQUID': mod}))
+    assert len(calls) > n_compiled
+    for a, c in zip(reference, third):
+        np.testing.assert_array_equal(a, c)
+    assert all(entry.read_bytes() != b'not a pickle' for entry in entries)
+    # the lambda backend is never stored
+    n_entries = len(list(tmp_path.glob('*/*.pkl')))
+    from symengine import Symbol
+    build_functions(Symbol('x') ** 3, [Symbol('x')], func_options={'backend': 'lambda'})
+    assert len(list(tmp_path.glob('*/*.pkl'))) == n_entries
+
+
+def test_disk_cache_keys_are_exact():
+    "Cache keys tell apart expressions that differ in a number's type or last bit, in symbols, or in input order."
+    from symengine import Symbol, Integer, Float, Rational, log
+    from pycalphad.codegen.disk_cache import expr_digest, key
+    x, y = Symbol('x'), Symbol('y')
+    one_ulp = np.nextafter(1.5, 2.0)
+    digests = [expr_digest([e]) for e in (x * 3, x * Float(3.0), x * Float(1.5), x * Float(one_ulp), x * Rational(3, 2),
+                                          y * 3, x * 3 + log(x), x * 3 + log(y))]
+    assert len(set(digests)) == len(digests)
+    # keys are taken of canonical graphs, whose form does not depend on how the expression was built
+    from pycalphad.codegen.sympydiff_utils import _canonical_real_graph
+    built_one_way = sum([x * 3, y, log(x), x * y], Integer(0))
+    built_other_way = sum([x * y, log(x), y, 3 * x], Integer(0))
+    assert expr_digest([_canonical_real_graph(built_one_way)]) == expr_digest([_canonical_real_graph(built_other_way)])
+    d = expr_digest([x * y])
+    opts = (('backend', 'llvm'), ('cse', True), ('opt_level', 0))
+    assert key('func', (x, y), None, d, opts) != key('func', (y, x), None, d, opts)
+    assert key('grad', (x, y), (x, y), d, opts) != key('grad', (x, y), (y, x), d, opts)
+    assert key('grad', (x, y), (x, y), d, opts) != key('hess', (x, y), (x, y), d, opts)
+    assert key('func', (x, y), None, d, opts) != key('func', (x, y), None, d, opts[:2] + (('opt_level', 1),))

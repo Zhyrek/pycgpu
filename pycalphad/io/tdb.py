@@ -3,10 +3,8 @@ The tdb module provides support for reading and writing databases in
 Thermo-Calc TDB format.
 """
 
-from pyparsing import CaselessKeyword, CharsNotIn, Group
-from pyparsing import LineEnd, MatchFirst, OneOrMore, Optional, SkipTo
-from pyparsing import ZeroOrMore, Suppress, White, Word, alphanums, alphas, nums
-from pyparsing import DelimitedList, ParseException
+# pyparsing is imported lazily (see _tdb_grammar): most TDB commands are tokenized by
+# _fast_tokenize, and pyparsing is only needed for the commands that it declines.
 import re
 from symengine.lib.symengine_wrapper import UniversalSet, Union, Complement
 from symengine import sympify, And, Or, Not, EmptySet, Interval, Piecewise, Add, Mul, Pow
@@ -14,10 +12,10 @@ from symengine import Float, Symbol, LessThan, StrictLessThan, S, E
 from tinydb import where
 from pycalphad import Database
 from pycalphad.io.database import DatabaseExportError, DiffusionModel
-from pycalphad.io.grammar import float_number, chemical_formula
 from pycalphad.variables import Species
 import pycalphad.variables as v
 from pycalphad.io.tdb_keywords import expand_keyword, TDB_PARAM_TYPES, TDB_PHASE_DESCRIPTIONS
+from pycalphad.io.grammar import regex_after_decimal as _regex_after_decimal
 from pycalphad.core.utils import generate_symmetric_group
 from collections import defaultdict, namedtuple
 import ast
@@ -140,43 +138,70 @@ def _make_piecewise_ast(toks):
     expr_cond_pairs.append((0, True))
     return Piecewise(*expr_cond_pairs)
 
-class TCCommand(CaselessKeyword): #pylint: disable=R0903
-    """
-    Parser element for dealing with Thermo-Calc command abbreviations.
-    """
-    def parseImpl(self, instring, loc, doActions=True):
-        # Find the end of the keyword by searching for an end character
-        start = loc
-        endchars = ' ():,'
-        loc = -1
-        for charx in endchars:
-            locx = instring.find(charx, start)
-            if locx != -1:
-                # match the end-character closest to the start character
-                if loc != -1:
-                    loc = min(loc, locx)
-                else:
-                    loc = locx
-        # if no end character found, just match the whole thing
-        if loc == -1:
-            loc = len(instring)
-        try:
-            res = expand_keyword([self.match], instring[start:loc])
-            if len(res) > 1:
-                self.errmsg = '{0!r} is ambiguous: matches {1}' \
-                    .format(instring[start:loc], res)
-                raise ParseException(instring, loc, self.errmsg, self)
-            # res[0] is the unambiguous expanded keyword
-            # in principle, res[0] == self.match
-            return loc, res[0]
-        except ValueError:
-            pass
-        raise ParseException(instring, loc, self.errmsg, self)
+@functools.lru_cache(maxsize=None)
+def _tc_command_class():
+    "Build the TCCommand pyparsing element class (imports pyparsing on first use)."
+    from pyparsing import CaselessKeyword, ParseException
 
-def _tdb_grammar(): #pylint: disable=R0914
+    class TCCommand(CaselessKeyword): #pylint: disable=R0903
+        """
+        Parser element for dealing with Thermo-Calc command abbreviations.
+        """
+        def parseImpl(self, instring, loc, doActions=True):
+            # Find the end of the keyword by searching for an end character
+            start = loc
+            endchars = ' ():,'
+            loc = -1
+            for charx in endchars:
+                locx = instring.find(charx, start)
+                if locx != -1:
+                    # match the end-character closest to the start character
+                    if loc != -1:
+                        loc = min(loc, locx)
+                    else:
+                        loc = locx
+            # if no end character found, just match the whole thing
+            if loc == -1:
+                loc = len(instring)
+            try:
+                res = expand_keyword([self.match], instring[start:loc])
+                if len(res) > 1:
+                    self.errmsg = '{0!r} is ambiguous: matches {1}' \
+                        .format(instring[start:loc], res)
+                    raise ParseException(instring, loc, self.errmsg, self)
+                # res[0] is the unambiguous expanded keyword
+                # in principle, res[0] == self.match
+                return loc, res[0]
+            except ValueError:
+                pass
+            raise ParseException(instring, loc, self.errmsg, self)
+
+    return TCCommand
+
+
+def __getattr__(name):
+    # TCCommand used to be a module-level class; keep it importable without
+    # importing pyparsing when this module is imported.
+    if name == 'TCCommand':
+        return _tc_command_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _tdb_grammar(func_expr_action=None): #pylint: disable=R0914
     """
     Convenience function for getting the pyparsing grammar of a TDB file.
+
+    ``func_expr_action`` replaces the parse action that turns function expressions
+    into Piecewise objects (used by the tests that compare against _fast_tokenize).
     """
+    from pyparsing import CharsNotIn, Group
+    from pyparsing import LineEnd, MatchFirst, OneOrMore, Optional, SkipTo
+    from pyparsing import ZeroOrMore, Suppress, White, Word, alphanums, alphas, nums
+    from pyparsing import DelimitedList, CaselessKeyword
+    from pycalphad.io.grammar import float_number, chemical_formula
+    TCCommand = _tc_command_class()
+    if func_expr_action is None:
+        func_expr_action = _make_piecewise_ast
     int_number = Word(nums).set_parse_action(lambda t: [int(t[0])])
     # symbol name, e.g., phase name, function name
     symbol_name = Word(alphanums+'_:', min=1)
@@ -203,7 +228,7 @@ def _tdb_grammar(): #pylint: disable=R0914
         Suppress(White()) + CharsNotIn(' !', exact=1) + SkipTo(LineEnd())
     # FUNCTION
     cmd_function = TCCommand('FUNCTION') + symbol_name + \
-        func_expr.set_parse_action(_make_piecewise_ast) + \
+        func_expr.set_parse_action(func_expr_action) + \
         Optional(Suppress(reference_key)) + LineEnd()
     # ASSESSED_SYSTEMS
     cmd_ass_sys = TCCommand('ASSESSED_SYSTEMS') + SkipTo(LineEnd())
@@ -238,7 +263,7 @@ def _tdb_grammar(): #pylint: disable=R0914
         Optional(Suppress('&') + Word(alphas+'/-', min=1, max=2), default=None) + \
         Suppress(',') + constituent_array + \
         Optional(Suppress(';') + int_number, default=0) + \
-        Suppress(')') + func_expr.set_parse_action(_make_piecewise_ast) + \
+        Suppress(')') + func_expr.set_parse_action(func_expr_action) + \
         Optional(Suppress(reference_key)) + LineEnd()
     # ZEROVOLUME_SPECIES
     cmd_zerovolume = TCCommand('ZEROVOLUME_SPECIES') + SkipTo(LineEnd())
@@ -414,9 +439,11 @@ def _process_parameter(targetdb, param_type, phase_name, diffusing_species,
     Process the PARAMETER command.
     """
     # sorting lx is _required_ here: see issue #17 on GitHub
+    if hasattr(constituent_array, 'as_list'):
+        constituent_array = constituent_array.as_list()  # pyparsing ParseResults
     targetdb.add_parameter(param_type, phase_name.upper(),
                            [[c.upper() for c in sorted(lx)]
-                            for lx in constituent_array.as_list()],
+                            for lx in constituent_array],
                            param_order, param, ref, diffusing_species, force_insert=False)
 
 def _unimplemented(*args, **kwargs): #pylint: disable=W0613
@@ -1059,6 +1086,432 @@ def write_tdb(dbf, fd, groupby='subsystem', if_incompatible='warn', maxlen=78):
     fd.write(reflow_text(output, linewidth=maxlen))
 
 
+# --- Fast tokenizer -------------------------------------------------------------
+#
+# pyparsing dominates the cost of reading a TDB file. _fast_tokenize handles the common
+# forms of the commands without it and returns exactly the tokens that the grammar of
+# _tdb_grammar would (each piece below names the grammar element it mirrors); the
+# tokens then go through the same _TDB_PROCESSOR functions. It is deliberately stricter
+# than the grammar: whenever the input is unusual (a character pyparsing treats as
+# whitespace other than ' ', a word that runs into the next token, a marker it cannot
+# place, DIFFUSION, ...) it returns None and read_tdb parses that command with pyparsing,
+# so odd input and errors behave exactly as before.
+# pycalphad/tests/test_database.py compares the two tokenizers command by command.
+
+# Order of the alternatives in _tdb_grammar's MatchFirst
+_TDB_COMMANDS = ('ELEMENT', 'SPECIES', 'TYPE_DEFINITION', 'FUNCTION', 'ASSESSED_SYSTEMS',
+                 'DEFINE_SYSTEM_DEFAULT', 'DEFAULT_COMMAND', 'DATABASE_INFO', 'VERSION_DATE',
+                 'REFERENCE_FILE', 'ADD_REFERENCES', 'LIST_OF_REFERENCES', 'TEMPERATURE_LIMITS',
+                 'PHASE', 'CONSTITUENT', 'PARAMETER', 'ZEROVOLUME_SPECIES', 'DIFFUSION')
+# Commands whose rule is TCCommand(...) + SkipTo(LineEnd())
+_SKIPTO_COMMANDS = frozenset(('ASSESSED_SYSTEMS', 'DEFINE_SYSTEM_DEFAULT', 'DEFAULT_COMMAND',
+                              'DATABASE_INFO', 'VERSION_DATE', 'REFERENCE_FILE', 'ADD_REFERENCES',
+                              'LIST_OF_REFERENCES', 'TEMPERATURE_LIMITS', 'ZEROVOLUME_SPECIES'))
+# grammar.float_number (same pattern; pyparsing's Regex is re.match at the location)
+_FLOAT_RE = re.compile(r'[-+]?([0-9]+\.(?!([0-9]|[eE])))|{0}'.format(_regex_after_decimal))
+# Word(alphanums+'_-:()/'): symbol_name and ref_phase_name
+_SYMBOL_RE = re.compile(r'[A-Za-z0-9_\-:()/]+')
+# Word(alphanums+'+-*/_.'): species_name
+_SPECIES_RE = re.compile(r'[A-Za-z0-9+\-*/_.]+')
+# Word(alphanums+':_-'): reference_key
+_REFKEY_RE = re.compile(r'[A-Za-z0-9:_\-]+')
+# Word(alphas+'/-', min=1, max=2), only when the run of those characters is 1-2 long
+_ELEMENT_RE = re.compile(r'[A-Za-z/\-]{1,2}(?![A-Za-z/\-])')
+# Word(alphas, min=1, max=2) in chemical_formula, only when the run of letters is 1-2 long
+_FORMULA_ELEMENT_RE = re.compile(r'[A-Za-z]{1,2}(?![A-Za-z])')
+# Word(nums): int_number
+_INT_RE = re.compile(r'[0-9]+')
+# Word('+-'+nums) whose int() conversion succeeds: pos_neg_int_number
+_CHARGE_RE = re.compile(r'[-+]?[0-9]+(?![-+0-9])')
+# End of a TCCommand keyword
+_KEYWORD_END_RE = re.compile(r'[ ():,]')
+_NOT_SPACE_RE = re.compile(r'[^ ]')
+# The same elements with the whitespace pyparsing skips before them. None of them can
+# start with a space, so ' *' cannot backtrack into a different match.
+_WS_FLOAT_RE = re.compile(r' *({0})'.format(_FLOAT_RE.pattern))
+_CONSTITUENT_ITEM_RE = re.compile(r' *(?:, *)?([A-Za-z0-9+\-*/_.]+)(?: *%)?')  # Optional(',') + species_name
+_DELIMITER_RE = re.compile(r' *:')
+_COMMAS_RE = re.compile(r'(?: *,)*')  # ZeroOrMore(',')
+_WS_Y_RE = re.compile(r' *Y')
+_WS_N_RE = re.compile(r' *N')
+
+
+class _RawFuncExpr(list):
+    "The tokens that func_expr hands to its parse action (_make_piecewise_ast)."
+    __slots__ = ()
+
+
+@functools.lru_cache(maxsize=1024)
+def _matching_commands(candidate):
+    "The commands whose TCCommand accepts this keyword, in the grammar's order."
+    matches = []
+    for command in _TDB_COMMANDS:
+        try:
+            matches.append(expand_keyword([command], candidate)[0])
+        except ValueError:
+            pass
+    return tuple(matches)
+
+
+@functools.lru_cache(maxsize=1024)
+def _matching_param_type(candidate):
+    "The first parameter type whose TCCommand accepts this keyword (MatchFirst over TDB_PARAM_TYPES)."
+    for param_type in TDB_PARAM_TYPES:
+        try:
+            return expand_keyword([param_type], candidate)[0]
+        except ValueError:
+            pass
+    return None
+
+
+def _skip(s, pos):
+    "Skip the default pyparsing whitespace (only ' ' can occur here)."
+    m = _NOT_SPACE_RE.search(s, pos)
+    return len(s) if m is None else m.start()
+
+
+def _ends_word(s, pos):
+    "True if pos is at the end of s or at a space."
+    return pos == len(s) or s[pos] == ' '
+
+
+def _scan_float(s, pos):
+    """float_number at pos (after whitespace), only if it ends at a space or the end.
+
+    Returns (value, end) or None.
+    """
+    m = _FLOAT_RE.match(s, _skip(s, pos))
+    if m is None or not _ends_word(s, m.end()):
+        return None
+    return float(m.group()), m.end()
+
+
+def _scan_keyword(s, pos):
+    "TCCommand: the candidate keyword at pos (after whitespace) and its end."
+    pos = _skip(s, pos)
+    m = _KEYWORD_END_RE.search(s, pos)
+    end = len(s) if m is None else m.start()
+    return s[pos:end], end
+
+
+def _scan_constituent_array(s, pos):
+    """constituent_array at pos. Returns (sublattices, end) or None.
+
+    Group(DelimitedList(Group(OneOrMore(Optional(Suppress(',')) + species_name)), ':'))
+    with species_name = Word(alphanums+'+-*/_.') + Optional(Suppress('%'))
+    """
+    sublattices = []
+    match_item = _CONSTITUENT_ITEM_RE.match
+    while True:
+        start = pos
+        if sublattices:
+            m = _DELIMITER_RE.match(s, pos)
+            if m is None:
+                break
+            pos = m.end()
+        species = []
+        m = match_item(s, pos)
+        while m is not None:
+            species.append(m.group(1))
+            pos = m.end()
+            m = match_item(s, pos)
+        if not species:
+            if not sublattices:
+                return None
+            # DelimitedList backs off the trailing delimiter
+            pos = start
+            break
+        sublattices.append(species)
+    return sublattices, pos
+
+
+def _scan_func_expr(s, pos):
+    """func_expr at pos. Returns (_RawFuncExpr, end) or None.
+
+    (float_number | ZeroOrMore(',') -> 0.01)
+    + OneOrMore(SkipTo(';') + Suppress(';') + ZeroOrMore(Suppress(',')) + Optional(float_number)
+                + Suppress(Optional(Word('Yy', exact=1))), stop_on=Word('Nn', exact=1))
+    + Suppress(Optional(Word('Nn', exact=1)))
+    """
+    n = len(s)
+    m = _WS_FLOAT_RE.match(s, pos)
+    if m is not None:
+        if not _ends_word(s, m.end()):
+            return None  # a number that runs into the expression
+        toks = _RawFuncExpr([float(m.group(1))])
+        pos = m.end()
+    else:
+        pos = _COMMAS_RE.match(s, pos).end()
+        toks = _RawFuncExpr([0.01])
+    while True:
+        p = _skip(s, pos)
+        if p < n and s[p] in 'NY':
+            # stop_on=Word('Nn', exact=1); a 'Y' here would be read as an expression
+            if not _ends_word(s, p + 1) or s[p] == 'Y' or len(toks) == 1:
+                return None
+            break
+        semicolon = s.find(';', p)
+        if semicolon == -1:
+            if len(toks) == 1:
+                return None
+            break
+        if len(toks) % 2 == 0:
+            return None  # the previous range has no upper temperature
+        toks.append(s[p:semicolon])
+        pos = _COMMAS_RE.match(s, semicolon + 1).end()
+        m = _WS_FLOAT_RE.match(s, pos)
+        if m is not None:
+            if not _ends_word(s, m.end()):
+                return None
+            toks.append(float(m.group(1)))
+            pos = m.end()
+        m = _WS_Y_RE.match(s, pos)
+        if m is not None:
+            if not _ends_word(s, m.end()):
+                return None
+            pos = m.end()
+    m = _WS_N_RE.match(s, pos)
+    if m is not None:
+        pos = m.end()
+    return toks, pos
+
+
+def _scan_line_end(s, pos, reference_key=False):
+    "Optional(Suppress(reference_key)) + LineEnd(): True if only that is left."
+    pos = _skip(s, pos)
+    if reference_key and pos < len(s):
+        m = _REFKEY_RE.match(s, pos)
+        if m is None:
+            return False
+        pos = _skip(s, m.end())
+    return pos == len(s)
+
+
+def _scan_word(regex, s, pos):
+    "A Word (after whitespace) that must end at a space or the end. Returns (word, end) or None."
+    m = regex.match(s, _skip(s, pos))
+    if m is None or not _ends_word(s, m.end()):
+        return None
+    return m.group(), m.end()
+
+
+def _tokenize_parameter(s, pos):
+    n = len(s)
+    candidate, pos = _scan_keyword(s, pos)
+    if not candidate:
+        return None
+    param_type = _matching_param_type(candidate)
+    if param_type is None:
+        return None
+    p = _skip(s, pos)
+    if p == n or s[p] != '(':
+        return None
+    m = _SYMBOL_RE.match(s, _skip(s, p + 1))
+    if m is None:
+        return None
+    phase_name = m.group()
+    p = _skip(s, m.end())
+    diffusing_species = None
+    if p < n and s[p] == '&':
+        m = _ELEMENT_RE.match(s, _skip(s, p + 1))
+        if m is None:
+            return None
+        diffusing_species = m.group()
+        p = _skip(s, m.end())
+    if p == n or s[p] != ',':
+        return None
+    res = _scan_constituent_array(s, p + 1)
+    if res is None:
+        return None
+    constituent_array, pos = res
+    p = _skip(s, pos)
+    param_order = 0
+    if p < n and s[p] == ';':
+        m = _INT_RE.match(s, _skip(s, p + 1))
+        if m is None:
+            return None
+        param_order = int(m.group())
+        p = _skip(s, m.end())
+    if p == n or s[p] != ')':
+        return None
+    res = _scan_func_expr(s, p + 1)
+    if res is None or not _scan_line_end(s, res[1], reference_key=True):
+        return None
+    return ['PARAMETER', param_type, phase_name, diffusing_species, constituent_array,
+            param_order, res[0]]
+
+
+def _tokenize_function(s, pos):
+    name = _scan_word(_SYMBOL_RE, s, pos)
+    if name is None:
+        return None
+    res = _scan_func_expr(s, name[1])
+    if res is None or not _scan_line_end(s, res[1], reference_key=True):
+        return None
+    return ['FUNCTION', name[0], res[0]]
+
+
+def _tokenize_element(s, pos):
+    element = _scan_word(_ELEMENT_RE, s, pos)
+    if element is None:
+        return None
+    ref_phase = _scan_word(_SYMBOL_RE, s, element[1])
+    if ref_phase is None:
+        return None
+    tokens = ['ELEMENT', element[0], ref_phase[0]]
+    pos = ref_phase[1]
+    for _ in range(3):
+        number = _scan_float(s, pos)
+        if number is None:
+            return None
+        tokens.append(number[0])
+        pos = number[1]
+    if not _scan_line_end(s, pos):
+        return None
+    return tokens
+
+
+def _tokenize_species(s, pos):
+    n = len(s)
+    m = _SPECIES_RE.match(s, _skip(s, pos))
+    if m is None:
+        return None
+    name = m.group()
+    pos = m.end()
+    p = _skip(s, pos)
+    if p < n and s[p] == '%':
+        pos = p + 1
+    elif pos == p:
+        return None  # the formula would run into the name
+    # chemical_formula: Group(OneOrMore(Word(alphas, min=1, max=2) + Optional(float_number, default=1.0)))
+    #                   + Optional(Suppress('/') + pos_neg_int_number, default=0)
+    formula = []
+    while True:
+        m = _FORMULA_ELEMENT_RE.match(s, _skip(s, pos))
+        if m is None:
+            break
+        formula.append(m.group())
+        pos = m.end()
+        m = _FLOAT_RE.match(s, _skip(s, pos))
+        if m is None:
+            formula.append(1.0)
+        else:
+            formula.append(float(m.group()))
+            pos = m.end()
+    if not formula:
+        return None
+    charge = 0
+    p = _skip(s, pos)
+    if p < n and s[p] == '/':
+        m = _CHARGE_RE.match(s, _skip(s, p + 1))
+        if m is None:
+            return None
+        charge = int(m.group())
+        pos = m.end()
+    if not _scan_line_end(s, pos):
+        return None
+    return ['SPECIES', name, formula, charge]
+
+
+def _tokenize_phase(s, pos):
+    name = _scan_word(_SYMBOL_RE, s, pos)
+    if name is None:
+        return None
+    # Suppress(White()) + CharsNotIn(' !', min=1) + Suppress(White()) + Suppress(int_number)
+    p = _skip(s, name[1])
+    end = s.find(' ', p)
+    if p == len(s) or end == -1:
+        return None
+    typedefs = s[p:end]
+    m = _INT_RE.match(s, _skip(s, end))
+    if m is None or not _ends_word(s, m.end()):
+        return None
+    pos = m.end()
+    # Group(OneOrMore(float_number)) + Suppress(SkipTo(LineEnd()))
+    sublattices = []
+    while True:
+        p = _skip(s, pos)
+        if p == len(s) or _FLOAT_RE.match(s, p) is None:
+            break
+        number = _scan_float(s, p)
+        if number is None:
+            return None
+        sublattices.append(number[0])
+        pos = number[1]
+    if not sublattices:
+        return None
+    return ['PHASE', name[0], typedefs, sublattices]
+
+
+def _tokenize_constituent(s, pos):
+    m = _SYMBOL_RE.match(s, _skip(s, pos))
+    if m is None or not _ends_word(s, m.end()) or m.end() == len(s):
+        return None
+    name = m.group()
+    p = _skip(s, m.end())
+    if p == len(s) or s[p] != ':':
+        return None
+    res = _scan_constituent_array(s, p + 1)
+    if res is None:
+        return None
+    constituent_array, pos = res
+    p = _skip(s, pos)
+    if p == len(s) or s[p] != ':' or not _scan_line_end(s, p + 1):
+        return None
+    return ['CONSTITUENT', name, constituent_array]
+
+
+def _tokenize_typedef(s, pos):
+    # Suppress(White()) + CharsNotIn(' !', exact=1) + SkipTo(LineEnd())
+    if pos == len(s) or s[pos] != ' ':
+        return None
+    p = _skip(s, pos)
+    if p == len(s) or not _ends_word(s, p + 1):
+        return None
+    return ['TYPE_DEFINITION', s[p], s[_skip(s, p + 1):]]
+
+
+_FAST_TOKENIZERS = {
+    'PARAMETER': _tokenize_parameter,
+    'FUNCTION': _tokenize_function,
+    'ELEMENT': _tokenize_element,
+    'SPECIES': _tokenize_species,
+    'PHASE': _tokenize_phase,
+    'CONSTITUENT': _tokenize_constituent,
+    'TYPE_DEFINITION': _tokenize_typedef,
+}
+
+
+def _fast_tokenize(command):
+    """
+    Tokenize one TDB command (the text between two '!') without pyparsing.
+
+    Returns the same tokens as ``_tdb_grammar().parse_string(command)``, except that a
+    function expression is returned as a _RawFuncExpr (the tokens its parse action
+    receives), or None if the command should be parsed with pyparsing instead.
+    """
+    if '\r' in command or '\n' in command or '\t' in command:
+        return None
+    if not command.strip(' '):
+        # Every other alternative needs a token; ASSESSED_SYSTEMS + SkipTo(LineEnd()) matches.
+        return ['ASSESSED_SYSTEMS', '']
+    candidate, pos = _scan_keyword(command, 0)
+    if not candidate:
+        return None
+    commands = _matching_commands(candidate)
+    if not commands:
+        return None
+    # MatchFirst takes the first alternative that parses; the alternatives before
+    # commands[0] fail at their keyword, so if commands[0] parses, pyparsing picks it.
+    command_name = commands[0]
+    if command_name in _SKIPTO_COMMANDS:
+        return [command_name, command[_skip(command, pos):]]
+    tokenizer = _FAST_TOKENIZERS.get(command_name)
+    if tokenizer is None:
+        return None
+    return tokenizer(command, pos)
+
+
 def read_tdb(dbf, fd):
     """
     Parse a TDB file into a pycalphad Database object.
@@ -1075,9 +1528,9 @@ def read_tdb(dbf, fd):
     # Split the string by newlines
     splitlines = lines.split('\n')
     # Remove comments
-    splitlines = [k.split('$', 1)[0] for k in splitlines]
+    splitlines = [k.partition('$')[0] for k in splitlines]
     # Remove everything after command delimiter, but keep the delimiter so we can split later
-    splitlines = [k.split('!')[0] + ('!' if len(k.split('!')) > 1 else '') for k in splitlines]
+    splitlines = [''.join(k.partition('!')[:2]) for k in splitlines]
     # Combine everything back together
     lines = ' '.join(splitlines)
     # Now split by the command delimeter
@@ -1090,12 +1543,28 @@ def read_tdb(dbf, fd):
     dbf._typedefs_queue = []  # queue of type defintion lines to process
     dbf._diffusion_queue = {}  # {phase name: (model, arguments)} of the DIFFUSION commands
 
-    grammar = _tdb_grammar()
+    grammar = None  # built on first use
 
     char_idx = 0
     for command in commands:
         if len(command) == 0:
             continue
+        try:
+            tokens = _fast_tokenize(command)
+            if tokens is not None and isinstance(tokens[-1], _RawFuncExpr):
+                tokens[-1] = _make_piecewise_ast(tokens[-1])
+        except Exception:
+            # e.g. an expression that does not sympify: pyparsing runs the same parse
+            # action on the same tokens, so let it raise its own error
+            tokens = None
+        if tokens is not None:
+            _TDB_PROCESSOR[tokens[0]](dbf, *tokens[1:])
+            # Add 1 for removed '!' delimiter
+            char_idx += len(command) + 1
+            continue
+        if grammar is None:
+            from pyparsing import ParseException
+            grammar = _tdb_grammar()
         try:
             tokens = grammar.parse_string(command)
             _TDB_PROCESSOR[tokens[0]](dbf, *tokens[1:])

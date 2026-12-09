@@ -326,6 +326,48 @@ def test_keyword_resolution():
     assert tdb._matching_param_type.cache_info().maxsize is not None
 
 
+def test_sympify_string_cache():
+    a = tdb._sympify_string('+GHSERAL#+1.5*T*LN(T)')
+    b = tdb._sympify_string('+GHSERAL#+1.5*T*LN(T)')
+    assert a == b
+    assert tdb._sympify_string_cached.cache_info().maxsize is not None
+    # Errors are not cached: they are raised every time, with the same message
+    for _ in range(2):
+        with pytest.raises(ValueError, match='not in whitelist: T.real'):
+            tdb._sympify_string('T.real')
+        with pytest.raises(SyntaxError):
+            tdb._sympify_string('1..2')
+
+
+@pytest.mark.parametrize('expr', ['()', '( )', '*X', 'F(*X)', 'F( **X)', 'T.X', 'T . X', '1 .X', '(T).X', '1..X',
+                                  '1//2', 'F()', 'X(1)(*Y)', 'not T', 'T if T else T', 'T[1]', '-T,T', 'T<1', "'A'"])
+def test_whitelist_precheck_only_skips_safe_strings(expr):
+    "_only_whitelisted_nodes never vouches for a string whose AST has a node outside the whitelist."
+    try:
+        nodes = ast.Expression(ast.parse(expr).body[0].value)
+    except SyntaxError:
+        return
+    if tdb._only_whitelisted_nodes(expr):
+        assert all(type(n) in tdb._AST_WHITELIST for n in ast.walk(nodes)), expr
+
+
+def test_whitelist_precheck_random_strings():
+    rnd = random.Random(99)
+    pieces = ['T', 'X', 'GHSERAL', '_', 'ln', 'log', 'exp', 'LN', 'lnx', '1', '07', '1.5', '.5', '1.', '1E5', '1.E-3',
+              '1_0', '0X1F', '2J', '...', '+', '-', '*', '**', '/', '//', '(', ')', ' ', '.', 'E', 'J']
+    vouched = 0
+    for _ in range(20000):
+        expr = ''.join(rnd.choice(pieces) for _ in range(rnd.randint(1, 8)))
+        try:
+            nodes = ast.Expression(ast.parse(expr).body[0].value)
+        except Exception:
+            continue
+        if tdb._only_whitelisted_nodes(expr):
+            vouched += 1
+            assert all(type(n) in tdb._AST_WHITELIST for n in ast.walk(nodes)), expr
+    assert vouched > 1000
+
+
 def test_repeated_loads_are_identical():
     "Loading the same database twice (warm caches) gives the same result as the first load."
     text = (files(pycalphad.tests.databases) / 'alcrni.tdb').read_text()

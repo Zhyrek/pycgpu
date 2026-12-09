@@ -34,29 +34,71 @@ _AST_WHITELIST = [ast.Add, ast.BinOp, ast.Call, ast.Constant, ast.Div,
                   ast.Expression, ast.Load, ast.Mult, ast.Name,
                   ast.Pow, ast.Sub, ast.UAdd, ast.UnaryOp, ast.USub]
 
+_LN_RE = re.compile(r'(?<!\w)LN(?!\w)', flags=re.IGNORECASE)
+_LOG_RE = re.compile(r'(?<!\w)LOG(?!\w)', flags=re.IGNORECASE)
+_EXP_RE = re.compile(r'(?<!\w)EXP(?!\w)', flags=re.IGNORECASE)
+
+
+# Strings made only of these pieces cannot contain a Python keyword, a comparison, a
+# subscript, a string, etc.: what they parse to (and ast.parse must succeed first) is
+# built from Name, Constant, BinOp, UnaryOp and Call nodes, plus four nodes outside
+# _AST_WHITELIST that _UNSAFE_PIECES_RE looks for: FloorDiv ('//'), Attribute ('.'
+# followed by a name, as in 'T.X' or '1 .X'), Starred/keyword arguments ('F(*X)',
+# 'F(**X)', or a leading '*X') and the empty Tuple ('()'; this also sends calls without
+# arguments, 'F()', through the full check).
+_SAFE_CHARACTERS_RE = re.compile(r'(?:[A-Z0-9_ .+\-*/()]|(?<![A-Za-z0-9_])(?:ln|log|exp)(?![A-Za-z0-9_]))*')
+_UNSAFE_PIECES_RE = re.compile(r'//|\. *[A-Za-z_]|\( *[*)]|^ *\*')
+
+
+def _only_whitelisted_nodes(expr_string):
+    "True if ast.parse(expr_string) can only contain _AST_WHITELIST nodes (False: check them)."
+    return (_SAFE_CHARACTERS_RE.fullmatch(expr_string) is not None
+            and _UNSAFE_PIECES_RE.search(expr_string) is None)
+
+
+_SUPPORTED_VARIABLES = (None, None)
+
+
+def _supported_variables():
+    """get_supported_variables(), rebuilt only when pycalphad.variables gains or loses names.
+
+    Returns (key, mapping); the key changes whenever the mapping is rebuilt.
+    """
+    global _SUPPORTED_VARIABLES
+    key = len(v.__dict__)
+    if _SUPPORTED_VARIABLES[0] != key:
+        _SUPPORTED_VARIABLES = (key, get_supported_variables())
+    return _SUPPORTED_VARIABLES
+
+
 def _sympify_string(math_string):
     "Convert math string into SymEngine object."
+    return _sympify_string_cached(math_string, _supported_variables()[0])
+
+
+# Cached on the exact input string: the result is an immutable SymEngine object that
+# depends only on that string and on the supported variables, whose key is part of the
+# cache key. Exceptions are not cached, so bad input raises the same error every time.
+@functools.lru_cache(maxsize=8192)
+def _sympify_string_cached(math_string, supported_variables_key):
     # drop pound symbols ('#') since they denote function names
     # we detect those automatically
     expr_string = math_string.replace('#', '')
     # sympify doesn't recognize LN as ln()
-    expr_string = \
-        re.sub(r'(?<!\w)LN(?!\w)', 'ln', expr_string, flags=re.IGNORECASE)
-    expr_string = \
-        re.sub(r'(?<!\w)LOG(?!\w)', 'log', expr_string, flags=re.IGNORECASE)
-    expr_string = \
-        re.sub(r'(?<!\w)EXP(?!\w)', 'exp', expr_string,
-               flags=re.IGNORECASE)
+    expr_string = _LN_RE.sub('ln', expr_string)
+    expr_string = _LOG_RE.sub('log', expr_string)
+    expr_string = _EXP_RE.sub('exp', expr_string)
 
     # sympify uses eval, so we need to sanitize the input
     nodes = ast.parse(expr_string)
     nodes = ast.Expression(nodes.body[0].value)
 
-    for node in ast.walk(nodes):
-        if type(node) not in _AST_WHITELIST: #pylint: disable=W1504
-            raise ValueError('Expression from TDB file not in whitelist: '
-                             '{}'.format(expr_string))
-    return sympify(expr_string).xreplace(get_supported_variables()).n()
+    if not _only_whitelisted_nodes(expr_string):
+        for node in ast.walk(nodes):
+            if type(node) not in _AST_WHITELIST: #pylint: disable=W1504
+                raise ValueError('Expression from TDB file not in whitelist: '
+                                 '{}'.format(expr_string))
+    return sympify(expr_string).xreplace(_SUPPORTED_VARIABLES[1]).n()
 
 def _parse_action(func):
     """

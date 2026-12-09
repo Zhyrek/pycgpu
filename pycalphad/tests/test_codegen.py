@@ -206,3 +206,43 @@ def test_constant_outputs_share_compiled_functions(monkeypatch):
     build_functions.cache_clear()
     assert build_functions(2 * x + 3 * y, [x, y], include_hess=True).hess is not lin1.hess
     assert len(calls) == n + 2
+
+
+@select_database("alcrni.tdb")
+def test_phase_record_factory_moles_and_caches(load_database, monkeypatch):
+    "The factory's moles are Model.moles exactly, and each compiled piece is built once per factory."
+    dbf = load_database()
+    comps = ['AL', 'CR', 'NI', 'VA']
+    models = {ph: Model(dbf, comps, ph) for ph in ('LIQUID', 'L12_FCC', 'B2')}
+    prf = PhaseRecordFactory(dbf, comps, [v.N, v.P, v.T], models)
+    for ph, mod in models.items():
+        for el in ('AL', 'CR', 'NI'):
+            for pfu in (True, False):
+                expr = prf._moles(ph, el, pfu)
+                assert expr == mod.moles(el, per_formula_unit=pfu)
+                assert str(expr) == str(mod.moles(el, per_formula_unit=pfu))
+    calls = _count_lambdify(monkeypatch)
+    prf.get('LIQUID')
+    n = len(calls)
+    assert n > 0
+    # G is compiled on first use: function, gradient and Hessian once each
+    prf.get_phase_property('LIQUID', 'G', include_grad=False, include_hess=False)
+    prf.get_phase_formula_energy('LIQUID')
+    assert len(calls) == n + 3
+    # asking again for any piece, or for the record, compiles nothing
+    prf.get('LIQUID')
+    prf.get_phase_formula_moles_element('LIQUID', 'AL', per_formula_unit=True)
+    prf.get_phase_formula_moles_element('LIQUID', 'AL', per_formula_unit=False, include_grad=False, include_hess=False)
+    prf.get_phase_formula_energy('LIQUID')
+    prf.get_phase_property('LIQUID', 'G', include_grad=True, include_hess=False)
+    assert len(calls) == n + 3
+    res = prf.get_phase_formula_moles_element('LIQUID', 'AL', per_formula_unit=False, include_grad=False, include_hess=False)
+    assert res.grad is None and res.hess is None
+    # a pickled factory drops its caches and builds again
+    loaded = pickle.loads(pickle.dumps(prf))
+    assert not any(k in loaded.__dict__ for k in PhaseRecordFactory._CACHES)
+    point = np.array([1, 101325, 1500, 0.2, 0.3, 0.5])
+    out1, out2 = np.zeros(1), np.zeros(1)
+    prf.get('LIQUID').obj(out1, point)
+    loaded.get('LIQUID').obj(out2, point)
+    np.testing.assert_array_equal(out1, out2)

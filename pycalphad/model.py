@@ -441,14 +441,7 @@ class Model(object):
         normalization = S.Zero
         if is_pure_element:
             element = list(species.constituents.keys())[0]
-            for idx, sublattice in enumerate(self.constituents):
-                active = sorted(set(sublattice).intersection(self.components))
-                result += self.site_ratios[idx] * \
-                    sum(int(spec.number_of_atoms > 0) * spec.constituents.get(element, 0) * v.SiteFraction(self.phase_name, idx, spec)
-                        for spec in active)
-                normalization += self.site_ratios[idx] * \
-                    sum(spec.number_of_atoms * v.SiteFraction(self.phase_name, idx, spec)
-                        for spec in active)
+            return self._element_moles(element, per_formula_unit, self._moles_terms())
         else:
             for idx, sublattice in enumerate(self.constituents):
                 active = sorted(set(sublattice).intersection({species}))
@@ -458,6 +451,30 @@ class Model(object):
                 normalization += self.site_ratios[idx] * \
                     sum(int(spec.number_of_atoms > 0) * v.SiteFraction(self.phase_name, idx, spec)
                         for spec in active)
+        if not per_formula_unit:
+            return result / normalization
+        else:
+            return result
+
+    def _moles_terms(self):
+        "For each sublattice, its site ratio and the (species, site fraction) of its active species, sorted."
+        return [(self.site_ratios[idx], [(spec, v.SiteFraction(self.phase_name, idx, spec))
+                                         for spec in sorted(set(sublattice).intersection(self.components))])
+                for idx, sublattice in enumerate(self.constituents)]
+
+    @staticmethod
+    def _element_moles(element, per_formula_unit, moles_terms):
+        """Model.moles of a pure element from _moles_terms(), which callers asking for many
+        elements of one phase can compute once."""
+        result = S.Zero
+        normalization = S.Zero
+        for site_ratio, active in moles_terms:
+            result += site_ratio * \
+                sum(int(spec.number_of_atoms > 0) * spec.constituents.get(element, 0) * site_fraction
+                    for spec, site_fraction in active)
+            normalization += site_ratio * \
+                sum(spec.number_of_atoms * site_fraction
+                    for spec, site_fraction in active)
         if not per_formula_unit:
             return result / normalization
         else:

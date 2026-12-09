@@ -140,20 +140,32 @@ class _GraphFunctions:
     """The function, gradient and Hessian of one expression, each compiled the first time it is requested.
 
     Requests for only the function, only the gradient, etc., of the same expression share one compile
-    of each piece. Every piece is compiled from the same canonical graph exactly as before.
+    of each piece. Every piece is compiled from the same canonical graph exactly as before. The
+    symbolic graphs are dropped once all three pieces are compiled with the default options.
     """
+    _DEFAULT = _lambdify_options_key(None)[1]
+
     def __init__(self, symengine_graph, inp, wrt):
         self.inp = inp
         self.wrt = wrt
-        self.graph = _canonical_real_graph(symengine_graph)
+        self._source = symengine_graph
+        self._graph = None
         self._grad_graphs = None
         self._compiled = {}
         self._lock = Lock()
 
-    def _get_grad_graphs(self):
+    def _exprs(self, kind):
+        if self._graph is None:
+            self._graph = _canonical_real_graph(self._source)
+        if kind == 'func':
+            return [self._graph]
         if self._grad_graphs is None:
-            self._grad_graphs = [self.graph.diff(w).xreplace({zoo: oo}) for w in self.wrt]
-        return self._grad_graphs
+            self._grad_graphs = [self._graph.diff(w).xreplace({zoo: oo}) for w in self.wrt]
+        if kind == 'grad':
+            return self._grad_graphs
+        if kind == 'hess':
+            return _hessian(self._grad_graphs, self.wrt)
+        raise ValueError(kind)
 
     def get(self, kind, options=None):
         "Compiled 'func', 'grad' or 'hess', built with the given lambdify options."
@@ -161,21 +173,24 @@ class _GraphFunctions:
         with self._lock:
             out = self._compiled.get(key)
             if out is None:
-                if kind == 'func':
-                    exprs = [self.graph]
-                elif kind == 'grad':
-                    exprs = self._get_grad_graphs()
-                elif kind == 'hess':
-                    exprs = _hessian(self._get_grad_graphs(), self.wrt)
-                else:
-                    raise ValueError(kind)
-                out = self._compiled[key] = _compile(self.inp, exprs, options)
+                out = self._compiled[key] = _compile(self.inp, self._exprs(kind), options)
+                if all((k, self._DEFAULT) in self._compiled for k in ('func', 'grad', 'hess')):
+                    self._graph = self._grad_graphs = None
         return out
 
 
 @lru_cache(maxsize=512)
 def _graph_functions(symengine_graph, inp, wrt):
     return _GraphFunctions(symengine_graph, inp, wrt)
+
+
+def _graph_functions_for(symengine_graph, variables, parameters=None, wrt=None):
+    "_GraphFunctions for build_functions' arguments: inputs are variables + parameters, wrt defaults to variables."
+    if wrt is None:
+        wrt = sympify(tuple(variables))
+    parameters = () if parameters is None else tuple(wrap_symbol(p) for p in parameters)
+    inp = sympify(tuple(variables) + parameters)
+    return _graph_functions(symengine_graph, tuple(inp), tuple(wrt))
 
 
 @lru_cache(maxsize=512)
@@ -224,22 +239,10 @@ def build_functions(symengine_graph, variables, parameters=None, wrt=None,
     Default options for compiling the function, gradient and Hessian are defined by ``_get_lambdify_options``.
 
     """
-    if wrt is None:
-        wrt = sympify(tuple(variables))
-    if parameters is None:
-        parameters = []
-    else:
-        parameters = [wrap_symbol(p) for p in parameters]
-    variables = tuple(variables)
-    parameters = tuple(parameters)
     func, grad, hess = None, None, None
-    # Replace complex infinity (zoo) with real infinity because SymEngine
-    # cannot lambdify complex numbers. We also replace in the derivatives in
-    # case some differentiation would produce a complex infinity. The
-    # replacement is assumed to be cheap enough that it's safer to replace the
-    # complex values and pay the minor time penalty.
-    inp = sympify(variables + parameters)
-    graph_functions = _graph_functions(symengine_graph, tuple(inp), tuple(wrt))
+    # Complex infinity (zoo) is replaced by real infinity and complex numbers by their real
+    # parts in the function and its derivatives, because SymEngine cannot lambdify complex numbers.
+    graph_functions = _graph_functions_for(symengine_graph, variables, parameters, wrt)
     func = graph_functions.get('func', func_options)
     if include_grad:
         grad = graph_functions.get('grad', grad_options)

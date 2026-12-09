@@ -402,13 +402,31 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
         if self.parameters.shape[0] > 0:
             free(dof_concat)
 
+    def _formula_moles_are_linear(self):
+        """
+        True if the moles of every element per formula unit are linear in the degrees of freedom
+        (so their Hessians, which the solver would otherwise evaluate every iteration, are zero).
+        Not the case for, e.g., the ionic liquid model, whose site ratios depend on site fractions.
+        """
+        try:
+            mod = self.phase_record_factory.models[self.phase_name]
+            dof_symbols = set(self.state_variables) | set(mod.site_fractions)
+            for element_name in self.nonvacant_elements:
+                moles = mod.moles(element_name, per_formula_unit=True)
+                for symbol in dof_symbols:
+                    if not dof_symbols.isdisjoint(moles.diff(symbol).free_symbols):
+                        return False
+            return True
+        except Exception:
+            return False
+
     cdef bint prepare_solver_functions(self) except -1:
         """
         Look up the functions the minimizer calls, so that the solver_* methods can be called without the GIL.
         Returns True if all of them can be called concurrently from several threads.
         """
         cdef FastFunction obj, formulaobj, formulagrad, formulahess
-        cdef bint reentrant
+        cdef bint reentrant, moles_linear
         cdef int el_idx
         if self._solver_functions_ready:
             return self._solver_functions_reentrant
@@ -423,12 +441,14 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
                          (<FastFunction>self._formulamoles_ptr[el_idx]).reentrant and
                          (<FastFunction>self._formulamolegrads_ptr[el_idx]).reentrant and
                          (<FastFunction>self._formulamolehessians_ptr[el_idx]).reentrant)
+        moles_linear = self._formula_moles_are_linear()
         # Building functions runs Python code, during which another thread may have finished this
         if not self._solver_functions_ready:
             self._obj = obj
             self._formulaobj = formulaobj
             self._formulagrad = formulagrad
             self._formulahess = formulahess
+            self._formula_moles_linear = moles_linear
             self._solver_functions_reentrant = reentrant
             self._solver_functions_ready = True
         return self._solver_functions_reentrant
@@ -440,17 +460,22 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
         cdef int j
         cdef int num_dof = self.num_statevars + self.phase_dof
         cdef int num_params = self.parameters.shape[0]
+        cdef double stack_buf[64]
         cdef double* dof_concat
         if num_params == 0:
             func.call(out, dof)
             return
-        dof_concat = <double *> malloc((num_dof + num_params) * sizeof(double))
+        if num_dof + num_params <= 64:
+            dof_concat = stack_buf
+        else:
+            dof_concat = <double *> malloc((num_dof + num_params) * sizeof(double))
         for j in range(num_dof):
             dof_concat[j] = dof[j]
         for j in range(num_params):
             dof_concat[num_dof + j] = self.parameters[j]
         func.call(out, dof_concat)
-        free(dof_concat)
+        if dof_concat != stack_buf:
+            free(dof_concat)
 
     # The solver_* methods require prepare_solver_functions() to have been called
 

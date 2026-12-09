@@ -5,41 +5,57 @@ from pycalphad.core.composition_set cimport CompositionSet
 from pycalphad.core.constants import MIN_SITE_FRACTION as _MIN_SITE_FRACTION
 cimport scipy.linalg.cython_lapack as cython_lapack
 from libc.stdlib cimport malloc, free
+from libc.string cimport memset, memcpy
 from libc.math cimport isnan, INFINITY
 from libc.float cimport DBL_EPSILON
 
+cdef int _LSTSQ_SMLSIZ = 50  # this is a guess
+cdef int _LSTSQ_NLVL = 10  # this is also a guess
+
+cdef inline int lstsq_lwork_for(int N) noexcept nogil:
+    return 12*N + 2*N*_LSTSQ_SMLSIZ + 8*N*_LSTSQ_NLVL + N + (_LSTSQ_SMLSIZ+1)*(_LSTSQ_SMLSIZ+1)
+
+cdef inline int lstsq_liwork_for(int N) noexcept nogil:
+    return 3*N*_LSTSQ_NLVL + 11*N + 1
+
 @cython.boundscheck(False)
-cdef void lstsq(double *A, int M, int N, double* x, double rcond) noexcept nogil:
+@cython.wraparound(False)
+cdef void lstsq_buf(double *A, int M, int N, double* x, double rcond,
+                    double* work, int lwork, int* iwork, double* singular_values) noexcept nogil:
     # Note: This function will destroy input matrix A
     cdef int i
     cdef int LDB = max(M, N)
     cdef int NRHS = 1
     cdef int info = 0
-    cdef int SMLSIZ = 50  # this is a guess
-    cdef int NLVL = 10  # this is also a guess
-    cdef int lwork = 12*N + 2*N*SMLSIZ + 8*N*NLVL + N*NRHS + (SMLSIZ+1)**2
     cdef int rank = 0
-    cdef double* work = <double*>malloc(lwork * sizeof(double))
-    cdef int* iwork = <int*>malloc((3*N*NLVL + 11*N + 1) * sizeof(int))
-    cdef double* singular_values = <double*>malloc(N * sizeof(double))
-    cdef bint isfinite = True
+    cdef bint ok = True
 
     for i in range(M*N):
         if isnan(A[i]):
-            isfinite = False
+            ok = False
+            break
 
-    if not isfinite:
+    if not ok:
         for i in range(N):
             x[i] = 0
     else:
         cython_lapack.dgelsd(&M, &N, &NRHS, A, &M, x, &LDB, singular_values, &rcond, &rank,
                             work, &lwork, iwork, &info)
-    free(iwork)
-    free(singular_values)
-    free(work)
     if info != 0:
         for i in range(N):
             x[i] = -1e19
+
+@cython.boundscheck(False)
+cdef void lstsq(double *A, int M, int N, double* x, double rcond) noexcept nogil:
+    cdef int lwork = lstsq_lwork_for(N)
+    cdef int liwork = lstsq_liwork_for(N)
+    cdef double* work = <double*>malloc(lwork * sizeof(double))
+    cdef int* iwork = <int*>malloc(liwork * sizeof(int))
+    cdef double* singular_values = <double*>malloc(N * sizeof(double))
+    lstsq_buf(A, M, N, x, rcond, work, lwork, iwork, singular_values)
+    free(iwork)
+    free(singular_values)
+    free(work)
 
 cpdef void lstsq_check_infeasible(double[:,::] A, double[::] b, double[::] out_x):
     # Note: This function will destroy input matrix A
@@ -53,27 +69,27 @@ cpdef void lstsq_check_infeasible(double[:,::] A, double[::] b, double[::] out_x
         out_x[:] = np.nan
 
 @cython.boundscheck(False)
-cdef void invert_matrix(double *A, int N, int* ipiv) noexcept nogil:
-    "A will be overwritten."
+@cython.wraparound(False)
+cdef void invert_matrix_buf(double *A, int N, int* ipiv, double* work) noexcept nogil:
+    "A will be overwritten. work must hold N doubles."
     cdef int info = 0
     cdef int i
-    cdef double* work = <double*>malloc(N * sizeof(double))
+    cdef int N2 = N * N
     cdef bint isfinite = True
 
-    for i in range(N**2):
+    for i in range(N2):
         if isnan(A[i]):
             isfinite = False
+            break
 
     if not isfinite:
-        for i in range(N**2):
-            A[i] = 0
+        memset(A, 0, N2 * sizeof(double))
     else:
         cython_lapack.dgetrf(&N, &N, A, &N, ipiv, &info)
         cython_lapack.dgetri(&N, A, &N, ipiv, work, &N, &info)
 
-    free(work)
     if info != 0:
-        for i in range(N**2):
+        for i in range(N2):
             A[i] = -1e19
 
 @cython.boundscheck(False)
@@ -98,11 +114,19 @@ cdef void compute_phase_matrix(double[:,::1] phase_matrix, double[:,::1] hess,
     # model we should also linearize the $\partial M / \partial y$ term by an expansion.
     # This introduces chemical potentials into the phase matrix and we use the ones
     # from the previous iteration.
-    for comp_idx in range(num_components):
-        compset.phase_record.solver_formulamole_hess(&mass_hess_tmp[0, 0], &phase_dof[0], comp_idx)
-        for i in range(compset.phase_record.phase_dof):
-            for j in range(compset.phase_record.phase_dof):
-                phase_matrix[i, j] -= chemical_potentials[comp_idx] * mass_hess_tmp[num_statevars+i, num_statevars+j]
+    if compset.phase_record._formula_moles_linear:
+        # The Hessians of the moles are identically zero here, so they are not evaluated.
+        # The update is kept, so that the result is the same bit for bit (signed zeros, NaN).
+        for comp_idx in range(num_components):
+            for i in range(compset.phase_record.phase_dof):
+                for j in range(compset.phase_record.phase_dof):
+                    phase_matrix[i, j] -= chemical_potentials[comp_idx] * 0.0
+    else:
+        for comp_idx in range(num_components):
+            compset.phase_record.solver_formulamole_hess(&mass_hess_tmp[0, 0], &phase_dof[0], comp_idx)
+            for i in range(compset.phase_record.phase_dof):
+                for j in range(compset.phase_record.phase_dof):
+                    phase_matrix[i, j] -= chemical_potentials[comp_idx] * mass_hess_tmp[num_statevars+i, num_statevars+j]
 
     for i in range(compset.phase_record.num_internal_cons):
         for j in range(compset.phase_record.phase_dof):
@@ -500,6 +524,9 @@ cdef class SystemSpecification:
         cdef bint converged = False
         cdef bint phases_changed = False
         cdef bint proceed = True
+        # The CompositionSet objects are only read after the loop, unless Python code runs during it
+        cdef bint always_sync = use_overrides or self.debugging_output
+        cdef bint synced = True
         cdef size_t iteration
         for iteration in range(max_iterations):
             if self.debugging_output:
@@ -513,7 +540,9 @@ cdef class SystemSpecification:
                     state._prepare(self)
             if not proceed:
                 break
-            solve_state_nogil(self, state, use_overrides)
+            # In the last iteration the dof may still be advanced after the recompute
+            synced = always_sync or (iteration + 1 == <size_t>max_iterations)
+            solve_state_nogil(self, state, use_overrides, synced)
             if use_overrides:
                 with gil:
                     proceed = self.post_solve_hook(state)
@@ -543,6 +572,9 @@ cdef class SystemSpecification:
                 step_size_initial = target_step_size * (state.iteration + 1) / (20)
                 step_size = min(target_step_size, step_size_initial)
                 advance_state_nogil(self, state, &state._equilibrium_soln[0], step_size)
+        if not synced:
+            # The loop ended right after a recompute, so the dof are those it saw
+            state._sync_compsets(self)
         if state.free_stable_compset_indices.shape[0] > self.max_num_free_stable_phases:
             # Gibbs phase rule violation in solution
             converged = False
@@ -574,32 +606,61 @@ cdef class CompsetState:
     # Bound by SystemState._prepare
     cdef CompositionSet compset
     cdef double[::1] dof
+    # Owns the memory of the arrays above (except ipiv and dof)
+    cdef object _buf_owner
+    # Phase amount (moles of atoms) at the last recompute, for a deferred CompositionSet update
+    cdef double _last_synced_np
 
     def __init__(self, SystemSpecification spec, CompositionSet compset):
-        self.trial_x_tmp = np.zeros(spec.num_statevars + compset.phase_record.phase_dof)
+        cdef int n_sv = spec.num_statevars
+        cdef int n_pdof = compset.phase_record.phase_dof
+        cdef int n_dof = n_sv + n_pdof
+        cdef int n_comp = spec.num_components
+        cdef int n_ic = compset.phase_record.num_internal_cons
+        cdef int n_loc = compset.num_phase_local_conditions
+        cdef int n_pm = n_pdof + n_ic + n_loc
+        cdef int total = (
+            n_dof                    # trial_x_tmp
+            + n_dof                  # grad
+            + n_dof * n_dof          # hess
+            + n_comp                 # masses (n_comp, 1)
+            + n_comp * n_dof         # mass_jac
+            + n_pm * n_pm            # phase_matrix
+            + n_pm * n_pm            # full_e_matrix
+            + n_pdof                 # c_G
+            + n_pdof * n_sv          # c_statevars
+            + n_comp * n_pdof        # c_component
+            + n_ic                   # internal_cons
+            + n_dof                  # moles_normalization_grad
+            + n_pdof                 # delta_y
+            + n_ic * n_dof           # cons_jac_tmp
+            + n_loc * n_dof          # phase_local_jac_tmp
+            + n_dof * n_dof          # mass_hess_tmp
+        )
+        # One allocation for all the work arrays, which are views into it
+        cdef np.ndarray buf = np.zeros(total)
+        cdef Py_ssize_t off = 0
+        self._buf_owner = buf
         self.energy = 0
-        self.grad = np.zeros(spec.num_statevars + compset.phase_record.phase_dof)
-        self.hess = np.zeros((spec.num_statevars + compset.phase_record.phase_dof,
-                             spec.num_statevars + compset.phase_record.phase_dof))
-        self.masses = np.zeros((spec.num_components, 1))
-        self.mass_jac = np.zeros((spec.num_components,
-                                  spec.num_statevars + compset.phase_record.phase_dof))
-        self.phase_matrix = np.zeros((compset.phase_record.phase_dof + compset.phase_record.num_internal_cons + compset.num_phase_local_conditions,
-                                      compset.phase_record.phase_dof + compset.phase_record.num_internal_cons + compset.num_phase_local_conditions))
-        self.full_e_matrix = np.zeros((compset.phase_record.phase_dof + compset.phase_record.num_internal_cons + compset.num_phase_local_conditions,
-                                       compset.phase_record.phase_dof + compset.phase_record.num_internal_cons + compset.num_phase_local_conditions))
-        self.c_G = np.zeros(compset.phase_record.phase_dof)
-        self.c_statevars = np.zeros((compset.phase_record.phase_dof, spec.num_statevars))
-        self.c_component = np.zeros((spec.num_components, compset.phase_record.phase_dof))
         self.moles_normalization = 0.0
-        self.internal_cons = np.zeros(compset.phase_record.num_internal_cons)
-        self.moles_normalization_grad = np.zeros(spec.num_statevars+compset.phase_record.phase_dof)
-        self.ipiv = np.empty(self.phase_matrix.shape[0], dtype=np.int32)
-        self.delta_y = np.zeros(compset.phase_record.phase_dof)
-        self.cons_jac_tmp = np.zeros((compset.phase_record.num_internal_cons, spec.num_statevars + compset.phase_record.phase_dof))
-        self.phase_local_jac_tmp = np.zeros((compset.num_phase_local_conditions, spec.num_statevars + compset.phase_record.phase_dof))
-        self.mass_hess_tmp = np.zeros((spec.num_statevars + compset.phase_record.phase_dof,
-                                       spec.num_statevars + compset.phase_record.phase_dof))
+        self.trial_x_tmp = buf[off:off + n_dof]; off += n_dof
+        self.grad = buf[off:off + n_dof]; off += n_dof
+        self.hess = buf[off:off + n_dof * n_dof].reshape(n_dof, n_dof); off += n_dof * n_dof
+        self.masses = buf[off:off + n_comp].reshape(n_comp, 1); off += n_comp
+        self.mass_jac = buf[off:off + n_comp * n_dof].reshape(n_comp, n_dof); off += n_comp * n_dof
+        self.phase_matrix = buf[off:off + n_pm * n_pm].reshape(n_pm, n_pm); off += n_pm * n_pm
+        self.full_e_matrix = buf[off:off + n_pm * n_pm].reshape(n_pm, n_pm); off += n_pm * n_pm
+        self.c_G = buf[off:off + n_pdof]; off += n_pdof
+        self.c_statevars = buf[off:off + n_pdof * n_sv].reshape(n_pdof, n_sv); off += n_pdof * n_sv
+        self.c_component = buf[off:off + n_comp * n_pdof].reshape(n_comp, n_pdof); off += n_comp * n_pdof
+        self.internal_cons = buf[off:off + n_ic]; off += n_ic
+        self.moles_normalization_grad = buf[off:off + n_dof]; off += n_dof
+        self.delta_y = buf[off:off + n_pdof]; off += n_pdof
+        self.cons_jac_tmp = buf[off:off + n_ic * n_dof].reshape(n_ic, n_dof); off += n_ic * n_dof
+        self.phase_local_jac_tmp = buf[off:off + n_loc * n_dof].reshape(n_loc, n_dof); off += n_loc * n_dof
+        self.mass_hess_tmp = buf[off:off + n_dof * n_dof].reshape(n_dof, n_dof); off += n_dof * n_dof
+        self.ipiv = np.empty(n_pm, dtype=np.int32)
+        self._last_synced_np = 0.0
 
     def __getstate__(self):
         return (np.array(self.trial_x_tmp), self.energy, np.array(self.grad), np.array(self.hess),
@@ -612,60 +673,66 @@ cdef class CompsetState:
          self.masses, self.mass_jac, self.c_G, self.c_statevars,
          self.c_component, self.moles_normalization, self.internal_cons, self.moles_normalization_grad,
          self.ipiv) = state
+        self._last_synced_np = 0.0
 
 
 cdef class SystemState:
     def __init__(self, SystemSpecification spec, list compsets):
         cdef CompositionSet compset
-        cdef int idx, comp_idx
+        cdef int idx, comp_idx, n_cs, n_dof_i, n_free_stable = 0
         cdef int max_num_dof = 0
-        cdef double[::1] x
-        self.compsets = compsets
         cdef double phase_comp_sum
-        for compset in compsets:
+        cdef double mass_val
+        self.compsets = compsets
+        n_cs = len(compsets)
+        for idx in range(n_cs):
+            compset = compsets[idx]
             compset.fixed = False
-        for idx in spec.fixed_stable_compset_indices:
-            compset = compsets[idx]
+            n_dof_i = compset.dof.shape[0]
+            if n_dof_i > max_num_dof:
+                max_num_dof = n_dof_i
+        for idx in range(spec.fixed_stable_compset_indices.shape[0]):
+            compset = compsets[spec.fixed_stable_compset_indices[idx]]
             compset.fixed = True
-        self.cs_states = [CompsetState(spec, compset) for compset in compsets]
-        for compset in compsets:
-            max_num_dof = max(max_num_dof, compset.dof.shape[0])
-        self.dof = np.zeros((len(compsets), max_num_dof))
-        for idx in range(len(compsets)):
+        self.cs_states = [CompsetState(spec, compsets[idx]) for idx in range(n_cs)]
+        self.dof = np.zeros((n_cs, max_num_dof))
+        self.phase_amt = np.empty(n_cs, dtype=np.float64)
+        self._free_stable_buffer = np.empty(n_cs, dtype=np.int32)
+        for idx in range(n_cs):
             compset = compsets[idx]
-            self.dof[idx, :compset.dof.shape[0]] = compset.dof
+            n_dof_i = compset.dof.shape[0]
+            memcpy(&self.dof[idx, 0], &compset.dof[0], n_dof_i * sizeof(double))
+            self.phase_amt[idx] = compset.NP
+            if (not compset.fixed) and (compset.NP > 0.0):
+                self._free_stable_buffer[n_free_stable] = idx
+                n_free_stable += 1
+        self.free_stable_compset_indices = self._free_stable_buffer[:n_free_stable]
         self.iteration = 0
         self.iterations_since_last_phase_change = 0
-        self.metastable_phase_iterations = np.zeros(len(compsets), dtype=np.int32)
-        self.times_compset_removed = np.zeros(len(compsets), dtype=np.int32)
-        # Phase fractions need to be converted to moles of formula
-        self.phase_amt = np.array([compset.NP for compset in compsets])
+        self.metastable_phase_iterations = np.zeros(n_cs, dtype=np.int32)
+        self.times_compset_removed = np.zeros(n_cs, dtype=np.int32)
         self.chemical_potentials = np.zeros(spec.num_components)
         self.previous_chemical_potentials = np.zeros(spec.num_components)
-        self.largest_chemical_potential_difference = -np.inf
+        self.largest_chemical_potential_difference = -INFINITY
         self.delta_statevars = np.zeros(spec.num_statevars)
-        self.phase_compositions = np.zeros((len(compsets), spec.num_components))
-        self.free_stable_compset_indices = np.array(np.nonzero([((compset.fixed==False) and (compset.NP>0))
-                                                                for compset in compsets])[0], dtype=np.int32)
+        self.phase_compositions = np.zeros((n_cs, spec.num_components))
         self.largest_statevar_change[0] = 0
         self.largest_phase_amt_change[0] = 0
         self.largest_y_change[0] = 0
         self.system_amount = 0
         self.mole_fractions = np.zeros(spec.num_components)
-        self._driving_forces = np.zeros(len(compsets))
-        self._phase_energies_per_mole_atoms = np.zeros((len(compsets), 1))
-        self._phase_amounts_per_mole_atoms = np.zeros((len(compsets), spec.num_components, 1))
+        self._driving_forces = np.zeros(n_cs)
+        self._phase_energies_per_mole_atoms = np.zeros((n_cs, 1))
+        self._phase_amounts_per_mole_atoms = np.zeros((n_cs, spec.num_components, 1))
 
-        cdef double[:, ::1] masses_tmp = np.zeros((spec.num_components, 1))
-        for idx in range(self.phase_amt.shape[0]):
-            compset = self.compsets[idx]
-            x = self.dof[idx, :compset.dof.shape[0]]
+        for idx in range(n_cs):
+            compset = compsets[idx]
             phase_comp_sum = 0.0
             for comp_idx in range(spec.num_components):
-                compset.phase_record.formulamole_obj(masses_tmp[comp_idx, :], x, comp_idx)
-                self.phase_compositions[idx, comp_idx] = masses_tmp[comp_idx, 0]
-                phase_comp_sum += self.phase_compositions[idx, comp_idx]
-                masses_tmp[:,:] = 0
+                mass_val = 0.0
+                compset.phase_record.solver_formulamole_obj(&mass_val, &self.dof[idx, 0], comp_idx)
+                self.phase_compositions[idx, comp_idx] = mass_val
+                phase_comp_sum += mass_val
             # Convert phase fractions to formula units
             self.phase_amt[idx] /= phase_comp_sum
 
@@ -693,7 +760,8 @@ cdef class SystemState:
         """
         cdef CompsetState csst
         cdef CompositionSet compset
-        cdef int idx, num_free_stable, max_num_free_variables
+        cdef int idx, num_free_stable, max_num_free_variables, need_lstsq_n
+        cdef int max_pm = 1
         cdef bint reentrant = True
         cdef dict phase_ids = {}
         if not (len(self.compsets) == len(self.cs_states) == self.dof.shape[0]):
@@ -706,6 +774,7 @@ cdef class SystemState:
             compset = self.compsets[idx]
             csst.compset = compset
             csst.dof = self.dof[idx, :compset.dof.shape[0]]
+            max_pm = max(max_pm, csst.full_e_matrix.shape[0])
             reentrant = compset.phase_record.prepare_solver_functions() and reentrant
             if compset.num_phase_local_conditions > 0:
                 reentrant = reentrant and compset.phase_local_cons_jac.reentrant
@@ -737,18 +806,39 @@ cdef class SystemState:
                 or self._ratio_test_matrix.shape[0] < max(num_free_components * self.num_compsets, 1):
             self._ratio_test_matrix = np.empty(max(num_free_components * self.num_compsets, 1))
             self._ratio_test_coefs = np.empty(max(num_free_components, self.num_compsets, 1))
+        # LAPACK workspaces, for the equilibrium system (lstsq), the ratio test (lstsq) and the phase matrices
+        need_lstsq_n = max(max_num_free_variables, self.num_compsets, 1)
+        if (not self._buffers_ready) or self._lstsq_s.shape[0] < need_lstsq_n:
+            self._lstsq_work = np.empty(lstsq_lwork_for(need_lstsq_n))
+            self._lstsq_iwork = np.empty(lstsq_liwork_for(need_lstsq_n), dtype=np.int32)
+            self._lstsq_s = np.empty(need_lstsq_n)
+        if (not self._buffers_ready) or self._invert_work.shape[0] < max_pm:
+            self._invert_work = np.empty(max_pm)
         self._buffers_ready = True
         return reentrant
 
     cpdef void recompute(self, SystemSpecification spec):
         if self._prepare(spec):
             with nogil:
-                self._recompute(spec)
+                self._recompute(spec, True)
         else:
-            self._recompute(spec)
+            self._recompute(spec, True)
 
     @cython.boundscheck(False)
-    cdef int _recompute(self, SystemSpecification spec) except -1 nogil:
+    @cython.wraparound(False)
+    cdef void _sync_compsets(self, SystemSpecification spec) noexcept nogil:
+        "Update every CompositionSet to the values of the last _recompute(spec, False)"
+        cdef int idx
+        for idx in range(self.num_compsets):
+            sync_compset(<CompsetState>self._cs_state_ptrs[idx], spec.num_statevars)
+
+    @cython.boundscheck(False)
+    cdef int _recompute(self, SystemSpecification spec, bint sync_compsets) except -1 nogil:
+        """
+        Evaluate all composition sets at the current dof. With sync_compsets False, the CompositionSet
+        objects are not updated; _sync_compsets must be called before they are used, while the dof
+        are unchanged.
+        """
         cdef int idx, comp_idx
         for comp_idx in range(self.mole_fractions.shape[0]):
             self.mole_fractions[comp_idx] = 0
@@ -760,7 +850,7 @@ cdef class SystemState:
             self.mole_fractions[comp_idx] /= self.system_amount
 
         for idx in range(self.num_compsets):
-            recompute_compset(self, spec, <CompsetState>self._cs_state_ptrs[idx], idx)
+            recompute_compset(self, spec, <CompsetState>self._cs_state_ptrs[idx], idx, sync_compsets)
         return 0
 
     cdef int compute_driving_forces(self) except -1 nogil:
@@ -804,7 +894,25 @@ cdef void add_compset_amounts(SystemState state, SystemSpecification spec, Comps
 
 
 @cython.boundscheck(False)
-cdef void recompute_compset(SystemState state, SystemSpecification spec, CompsetState csst, int idx) noexcept nogil:
+cdef void sync_compset(CompsetState csst, int num_statevars) noexcept nogil:
+    cdef double* x = &csst.dof[0]
+    csst.compset.solver_update(&x[num_statevars], csst.dof.shape[0] - num_statevars, csst._last_synced_np,
+                               x, num_statevars)
+
+
+cdef inline void zero_1d(double[::1] a) noexcept nogil:
+    if a.shape[0] > 0:
+        memset(&a[0], 0, a.shape[0] * sizeof(double))
+
+
+cdef inline void zero_2d(double[:, ::1] a) noexcept nogil:
+    if a.shape[0] > 0 and a.shape[1] > 0:
+        memset(&a[0, 0], 0, a.shape[0] * a.shape[1] * sizeof(double))
+
+
+@cython.boundscheck(False)
+cdef void recompute_compset(SystemState state, SystemSpecification spec, CompsetState csst, int idx,
+                            bint sync_compset) noexcept nogil:
     cdef int num_components = spec.num_components
     cdef int num_statevars = spec.num_statevars
     cdef int comp_idx, statevar_idx, i, j, num_phase_dof
@@ -814,23 +922,17 @@ cdef void recompute_compset(SystemState state, SystemSpecification spec, Compset
     phase_comp_sum = 0.0
     for comp_idx in range(num_components):
         phase_comp_sum += state.phase_compositions[idx, comp_idx]
-    csst.compset.solver_update(&x[num_statevars], csst.dof.shape[0] - num_statevars, state.phase_amt[idx] * phase_comp_sum,
-                               x, num_statevars)
+    csst._last_synced_np = state.phase_amt[idx] * phase_comp_sum
+    if sync_compset:
+        csst.compset.solver_update(&x[num_statevars], csst.dof.shape[0] - num_statevars, csst._last_synced_np,
+                                   x, num_statevars)
     csst.energy = 0
-    for comp_idx in range(csst.mass_jac.shape[0]):
-        for i in range(csst.mass_jac.shape[1]):
-            csst.mass_jac[comp_idx, i] = 0
+    zero_2d(csst.mass_jac)
     # Compute phase matrix (LHS of Eq. 41, Sundman 2015)
-    for i in range(csst.phase_matrix.shape[0]):
-        for j in range(csst.phase_matrix.shape[1]):
-            csst.phase_matrix[i, j] = 0
-    for i in range(csst.internal_cons.shape[0]):
-        csst.internal_cons[i] = 0
-    for i in range(csst.hess.shape[0]):
-        for j in range(csst.hess.shape[1]):
-            csst.hess[i, j] = 0
-    for i in range(csst.grad.shape[0]):
-        csst.grad[i] = 0
+    zero_2d(csst.phase_matrix)
+    zero_1d(csst.internal_cons)
+    zero_2d(csst.hess)
+    zero_1d(csst.grad)
 
     csst.compset.phase_record.solver_formulaobj(&csst.energy, x)
     for comp_idx in range(num_components):
@@ -841,23 +943,16 @@ cdef void recompute_compset(SystemState state, SystemSpecification spec, Compset
 
     compute_phase_matrix(csst.phase_matrix, csst.hess, csst.cons_jac_tmp, csst.phase_local_jac_tmp, csst.mass_hess_tmp, csst.compset, num_statevars, state.chemical_potentials, csst.dof)
     # Copy the phase matrix into the e matrix and invert the e matrix
-    for i in range(csst.full_e_matrix.shape[0]):
-        for j in range(csst.full_e_matrix.shape[1]):
-            csst.full_e_matrix[i,j] = csst.phase_matrix[i,j]
-    invert_matrix(&csst.full_e_matrix[0,0], csst.full_e_matrix.shape[0], &csst.ipiv[0])
+    if csst.full_e_matrix.shape[0] > 0:
+        memcpy(&csst.full_e_matrix[0, 0], &csst.phase_matrix[0, 0], csst.full_e_matrix.shape[0] * csst.full_e_matrix.shape[1] * sizeof(double))
+    invert_matrix_buf(&csst.full_e_matrix[0,0], csst.full_e_matrix.shape[0], &csst.ipiv[0], &state._invert_work[0])
 
     num_phase_dof = csst.compset.phase_record.phase_dof
-    for i in range(csst.c_G.shape[0]):
-        csst.c_G[i] = 0
-    for i in range(csst.c_statevars.shape[0]):
-        for j in range(csst.c_statevars.shape[1]):
-            csst.c_statevars[i, j] = 0
-    for i in range(csst.c_component.shape[0]):
-        for j in range(csst.c_component.shape[1]):
-            csst.c_component[i, j] = 0
+    zero_1d(csst.c_G)
+    zero_2d(csst.c_statevars)
+    zero_2d(csst.c_component)
     csst.moles_normalization = 0
-    for i in range(csst.moles_normalization_grad.shape[0]):
-        csst.moles_normalization_grad[i] = 0
+    zero_1d(csst.moles_normalization_grad)
     for i in range(num_phase_dof):
         for j in range(num_phase_dof):
             csst.c_G[i] -= csst.full_e_matrix[i, j] * csst.grad[num_statevars+j]
@@ -1070,9 +1165,9 @@ cpdef solve_state(SystemSpecification spec, SystemState state):
     cdef bint use_overrides = has_overridden_hooks(spec, state)
     if state._prepare(spec):
         with nogil:
-            solve_state_nogil(spec, state, use_overrides)
+            solve_state_nogil(spec, state, use_overrides, True)
     else:
-        solve_state_nogil(spec, state, use_overrides)
+        solve_state_nogil(spec, state, use_overrides, True)
     equilibrium_soln = np.array(state._equilibrium_soln[:count_free_variables(spec, state)])
     return equilibrium_soln
 
@@ -1092,10 +1187,11 @@ cdef void print_phase_matrices(SystemState state):
         print(f"inv phase matrix:\n{np.asarray(csst.full_e_matrix)}")
 
 
-cdef int solve_state_nogil(SystemSpecification spec, SystemState state, bint use_overrides) except -1 nogil:
+cdef int solve_state_nogil(SystemSpecification spec, SystemState state, bint use_overrides,
+                           bint sync_compsets) except -1 nogil:
     """
     Solve the equilibrium system at the current state for the step direction, into state._equilibrium_soln.
-    Requires state._prepare(spec).
+    Requires state._prepare(spec). With sync_compsets False, the CompositionSets are not updated (see _recompute).
     """
     cdef int chempot_idx, comp_idx, i
     cdef int num_rows = state.free_stable_compset_indices.shape[0] + spec.fixed_stable_compset_indices.shape[0] + \
@@ -1111,7 +1207,7 @@ cdef int solve_state_nogil(SystemSpecification spec, SystemState state, bint use
             state.recompute(spec)
             state._prepare(spec)
     else:
-        state._recompute(spec)
+        state._recompute(spec, sync_compsets)
 
     if spec.debugging_output:
         with gil:
@@ -1131,7 +1227,8 @@ cdef int solve_state_nogil(SystemSpecification spec, SystemState state, bint use
             print(f"equilibrium matrix:\n{np.asarray(state._equilibrium_matrix[:num_rows*num_columns]).reshape((num_rows, num_columns), order='F')}")
             print(f"equilibrium rhs: {np.asarray(state._equilibrium_soln[:num_rows])}")
 
-    lstsq(equilibrium_matrix, num_rows, num_columns, equilibrium_soln, 1e-16)
+    lstsq_buf(equilibrium_matrix, num_rows, num_columns, equilibrium_soln, 1e-16,
+              &state._lstsq_work[0], lstsq_lwork_for(num_columns), &state._lstsq_iwork[0], &state._lstsq_s[0])
 
     if spec.debugging_output:
         with gil:
@@ -1392,7 +1489,8 @@ cdef int ratio_test(SystemSpecification spec, SystemState state, int entering_cs
         coefs[i] = state.phase_compositions[entering_cs_idx, comp_idx]
         for j in range(num_stable):
             stable_compositions[i + j * num_free_components] = state.phase_compositions[stable_cs_indices[j], comp_idx]
-    lstsq(stable_compositions, num_free_components, num_stable, coefs, num_coefs * DBL_EPSILON)
+    lstsq_buf(stable_compositions, num_free_components, num_stable, coefs, num_coefs * DBL_EPSILON,
+              &state._lstsq_work[0], lstsq_lwork_for(num_stable), &state._lstsq_iwork[0], &state._lstsq_s[0])
     for j in range(num_stable):
         if coefs[j] > 0 and state.phase_amt[stable_cs_indices[j]] / coefs[j] < smallest_ratio:
             smallest_ratio = state.phase_amt[stable_cs_indices[j]] / coefs[j]

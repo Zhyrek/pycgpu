@@ -70,6 +70,7 @@ cdef public class PhaseRecord(object)[type PhaseRecordType, object PhaseRecordOb
     cdef public unicode phase_name 
     cdef bint _solver_functions_ready
     cdef bint _solver_functions_reentrant
+    cdef bint _formula_moles_linear
     cdef bint prepare_solver_functions(self) except -1
     cdef void call_function(self, FastFunction func, double* out, double* dof) noexcept nogil
     cdef void solver_obj(self, double* out, double* dof) noexcept nogil

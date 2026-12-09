@@ -24,10 +24,13 @@ cdef class SystemState:
     cdef int[::1] _phase_ids
     cdef int[::1] _free_stable_buffer, _new_free_stable_buffer, _remove_flags, _add_flags
     cdef double[::1] _equilibrium_matrix, _equilibrium_soln, _ratio_test_matrix, _ratio_test_coefs
+    cdef double[::1] _lstsq_work, _lstsq_s, _invert_work
+    cdef int[::1] _lstsq_iwork
     cdef bint _buffers_ready
     cdef bint _prepare(self, SystemSpecification spec) except -1
     cpdef void recompute(self, SystemSpecification spec)
-    cdef int _recompute(self, SystemSpecification spec) except -1 nogil
+    cdef int _recompute(self, SystemSpecification spec, bint sync_compsets) except -1 nogil
+    cdef void _sync_compsets(self, SystemSpecification spec) noexcept nogil
     cdef int compute_driving_forces(self) except -1 nogil
     cdef void increment_phase_metastability_counters(self) noexcept nogil
 
